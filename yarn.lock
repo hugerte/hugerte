@@ -6433,9 +6433,9 @@ fork-ts-checker-webpack-plugin@^8.0.0:
     tapable "^2.2.1"
 
 fork-ts-checker-webpack-plugin@^9.2.0:
-  version "9.2.0"
-  resolved "https://registry.yarnpkg.com/fork-ts-checker-webpack-plugin/-/fork-ts-checker-webpack-plugin-9.2.0.tgz#a0dfc08552b95fbca5bc54d6a0a0987a3e768b21"
-  integrity sha512-twjHKpPoZEpSN7+xDIrJgt7R4uOtUsZySNCYVrQH+rLFbp54f70L/rkMIy4h1IkshTjbpbUKEWHgVzStGqafTw==
+  version "9.2.3"
+  resolved "https://registry.yarnpkg.com/fork-ts-checker-webpack-plugin/-/fork-ts-checker-webpack-plugin-9.2.3.tgz#7810bb51eda105b35d6cf9e311017c8402a59dd1"
+  integrity sha512-MPG77ZesIa1w/Y4860V8zNYWKafNp6zygsa8JlBL1t/pLKSwSWYOi03Ltn9erPL6A+bSjVRijEnQL3lIFFvucA==
   dependencies:
     "@babel/code-frame" "^7.29.7"
     chalk "^4.1.2"
