@@ -1,9 +1,27 @@
+import { Arr } from '@ephox/katamari';
+import { Insert, InsertAll, SugarElement, SugarNode, Traverse } from '@ephox/sugar';
+
 import DOMUtils from 'hugerte/core/api/dom/DOMUtils';
 import Tools from 'hugerte/core/api/util/Tools';
 
 import * as NodeType from './NodeType';
 
 const DOM = DOMUtils.DOM;
+
+const normalizeListText = (list: SugarElement<Element>): SugarElement<Node>[] =>
+  Arr.bind(Arr.groupBy(Traverse.children(list), SugarNode.isText), (children) => {
+    const first = children[0];
+    if (!SugarNode.isText(first)) {
+      return children;
+    } else if (Arr.forall(children, (child) => /^[ \t\r\n\f]*$/.test(child.dom.textContent ?? ''))) {
+      return [];
+    } else {
+      const item = SugarElement.fromTag('li', list.dom.ownerDocument);
+      Insert.before(first, item);
+      InsertAll.append(item, children);
+      return [ item ];
+    }
+  });
 
 const normalizeList = (dom: DOMUtils, list: HTMLUListElement | HTMLOListElement): void => {
   const parentNode = list.parentElement;
@@ -40,5 +58,6 @@ const normalizeLists = (dom: DOMUtils, element: Element): void => {
 
 export {
   normalizeList,
-  normalizeLists
+  normalizeLists,
+  normalizeListText
 };
