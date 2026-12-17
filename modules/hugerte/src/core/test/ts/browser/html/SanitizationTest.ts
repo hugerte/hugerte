@@ -10,8 +10,8 @@ describe('browser.hugerte.core.html.SanitizationTest', () => {
   context('Sanitize html', () => {
     const isSafari = PlatformDetection.detect().browser.isSafari();
 
-    const testHtmlSanitizer = (testCase: { input: string; expected: string; mimeType: MimeType; sanitize?: boolean }, settings: DomParserSettings = {}) => {
-      const sanitizer = getSanitizer({ sanitize: testCase.sanitize ?? true, ...settings }, Schema());
+    const testHtmlSanitizer = (testCase: { input: string; expected: string; mimeType: MimeType; sanitize?: boolean }, settings: DomParserSettings = {}, schema = Schema()) => {
+      const sanitizer = getSanitizer({ sanitize: testCase.sanitize ?? true, ...settings }, schema);
 
       const body = document.createElement('body');
       body.innerHTML = testCase.input;
@@ -102,6 +102,28 @@ describe('browser.hugerte.core.html.SanitizationTest', () => {
       expected: '<svg><circle></circle></svg>',
       mimeType: 'text/html'
     }));
+
+    // Issue #367: tables are disallowed by the schema, but thead still needs to unwrap
+    // instead of being removed with its contents (DOMPurify's default FORBID_CONTENTS
+    // includes thead while its options replace, not merge, the default list).
+    it('#367: keeps thead when tables are allowed', () => testHtmlSanitizer({
+      input: '<table><thead><tr><td>Head</td></tr></thead><tbody><tr><td>Body</td></tr></tbody></table>',
+      expected: '<table><thead><tr><td>Head</td></tr></thead><tbody><tr><td>Body</td></tr></tbody></table>',
+      mimeType: 'text/html'
+    }, { validate: true }));
+
+    it('#367: sanitizes hoisted content of disallowed svg and math', () => testHtmlSanitizer({
+      input: '<svg onload="alert(1)"><script>alert(1)</script><circle onload="alert(1)"></circle>svg text</svg>' +
+        '<math onload="alert(2)"><script>alert(2)</script><mi onload="alert(2)"></mi>math text</math><p>safe</p>',
+      expected: 'svg textmath text<p>safe</p>',
+      mimeType: 'text/html'
+    }, { validate: true }, Schema({ valid_elements: 'p,strong/b,em/i,br' })));
+
+    it('#367: disallowed raw-text elements still drop their contents', () => testHtmlSanitizer({
+      input: '<script>alert(1)</script><style>body { color: red; }</style><p>safe</p>',
+      expected: '<p>safe</p>',
+      mimeType: 'text/html'
+    }, { validate: true }, Schema({ valid_elements: 'p,strong/b,em/i,br' })));
 
     // The namespace tracker used to pop only one stale scope per call, so a
     // node that was a sibling of an inner SVG which was itself a sibling of
