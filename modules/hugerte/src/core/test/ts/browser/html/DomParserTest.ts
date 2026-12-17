@@ -1331,6 +1331,17 @@ describe('browser.hugerte.core.html.DomParserTest', () => {
         assert.equal(serializedHtml, '<p>paragraph</p><p>div</p>');
       });
 
+      it('#367: unwraps disallowed table elements including thead without dropping content', () => {
+        const customSchema = Schema({ valid_elements: 'p,strong/b,em/i,br' });
+        const parser = DomParser({ forced_root_block: 'p', ...scenario.settings }, customSchema);
+        const serializedHtml = serializer.serialize(parser.parse(
+          '<table><thead><tr><td>Head</td></tr></thead><tbody><tr><td>Body</td></tr></tbody></table>'
+        ));
+        // Unwrapping puts the text of both cells next to each other, so the forced root block
+        // wraps them together. Before the fix the thead text was dropped entirely ("Body").
+        assert.equal(serializedHtml, '<p>HeadBody</p>');
+      });
+
       context('validate: false', () => {
         it('invalid elements and attributes should not be removed', () => {
           const parser = DomParser({ validate: false, ...scenario.settings }, Schema({ valid_elements: 'span[id]' }));
