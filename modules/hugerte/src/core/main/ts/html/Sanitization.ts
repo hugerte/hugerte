@@ -349,6 +349,27 @@ const getPurifyConfig = (settings: DomParserSettings, mimeType: DOMParserSupport
     // body is also allowed due to the DOMPurify checking the root node before sanitizing
     ALLOWED_TAGS: [ '#comment', '#cdata-section', 'body' ],
     ALLOWED_ATTR: [],
+    // DOMPurify replaces (does not merge) its default FORBID_CONTENTS list when an
+    // array is supplied. Its default list includes tags like thead, colgroup, svg
+    // and math, so disallowed elements on that list lose their children instead of
+    // being unwrapped. Only keep contents forbidden for tags whose text must never
+    // be hoisted: HugeRTE's raw-text/special elements (which processNode also empties
+    // before banning) and selectedcontent (DOMPurify forbids its contents to avoid a
+    // mirroring loop). Every other disallowed element is unwrapped by DOMPurify and
+    // its children are sanitised individually by the hooks.
+    FORBID_CONTENTS: [
+      'iframe',
+      'noembed',
+      'noframes',
+      'noscript',
+      'plaintext',
+      'script',
+      'selectedcontent',
+      'style',
+      'textarea',
+      'title',
+      'xmp'
+    ],
     // We sanitize in place and never read the returned TrustedHTML, so don't let every
     // DOMPurify instance try to register its own "dompurify" Trusted Types policy
     TRUSTED_TYPES_POLICY: null,
