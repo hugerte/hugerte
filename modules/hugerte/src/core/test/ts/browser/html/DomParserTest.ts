@@ -1702,6 +1702,12 @@ describe('browser.hugerte.core.html.DomParserTest', () => {
       assert.equal(t3.content.querySelector('a')?.getAttribute('target'), '_blank');
     });
 
+    it('leaves boundary-matching fallback elements to DOMPurify to remove (TINY-10305)', () => {
+      assert.equal(HtmlSerializer().serialize(DomParser().parse(
+        '<p>test</p><!--><iframe onload=alert(1)>-></body>-->'
+      )), '<p>test</p><!---->');
+    });
+
     it('removes malformed escaped noscript in HTML (TINY-11019)', () => {
       assert.equal(HtmlSerializer().serialize(DomParser().parse(
         '<noscript>&lt;/noscript&gt;&lt;style onload=xss()&gt;&lt;/style&gt;</noscript>'
