@@ -1051,7 +1051,10 @@ describe('browser.hugerte.core.html.DomParserTest', () => {
         assert.equal(serializedHtml, '<div><!--[CDATA[<!--x----><!--y-->--&gt;]]&gt;</div>');
 
         const serializedXHtml = serializer.serialize(parser.parse('<div><![CDATA[<!--x--><!--y-->--><!--]]></div>', { format: 'xhtml' }));
-        assert.equal(serializedXHtml, '<div><![CDATA[<!--x--><!--y-->--><!--]]></div>');
+        // With sanitization enabled, CDATA containing markup is dropped: in HTML a CDATA
+        // section is parsed as a bogus comment that ends at the first ">", so markup inside
+        // it would become live.
+        assert.equal(serializedXHtml, scenario.isSanitizeEnabled ? '<div></div>' : '<div><![CDATA[<!--x--><!--y-->--><!--]]></div>');
       });
 
       it('TINY-7756: Parsing invalid nested children', () => {
@@ -1331,6 +1334,17 @@ describe('browser.hugerte.core.html.DomParserTest', () => {
         assert.equal(serializedHtml, '<p>paragraph</p><p>div</p>');
       });
 
+      it('#367: unwraps disallowed table elements including thead without dropping content', () => {
+        const customSchema = Schema({ valid_elements: 'p,strong/b,em/i,br' });
+        const parser = DomParser({ forced_root_block: 'p', ...scenario.settings }, customSchema);
+        const serializedHtml = serializer.serialize(parser.parse(
+          '<table><thead><tr><td>Head</td></tr></thead><tbody><tr><td>Body</td></tr></tbody></table>'
+        ));
+        // Unwrapping puts the text of both cells next to each other, so the forced root block
+        // wraps them together. Before the fix the thead text was dropped entirely ("Body").
+        assert.equal(serializedHtml, '<p>HeadBody</p>');
+      });
+
       context('validate: false', () => {
         it('invalid elements and attributes should not be removed', () => {
           const parser = DomParser({ validate: false, ...scenario.settings }, Schema({ valid_elements: 'span[id]' }));
@@ -1599,6 +1613,124 @@ describe('browser.hugerte.core.html.DomParserTest', () => {
           it('TINY-10349: Embed elements with other mime type should preserve width and height attributes only',
             testConversion('<embed src="about:blank" type="application/pdf" width="100" height="100" style="color: red;">', '<iframe src="about:blank" width="100" height="100"></iframe>'));
         });
+      });
+    });
+  });
+
+  context('DOMPurify 3.5.x comment and CDATA hardening', () => {
+    const parseXhtml = (html: string) => HtmlSerializer().serialize(DomParser().parse(html, { format: 'xhtml' }));
+
+    it('drops a comment whose data starts with > instead of compensating it', () => {
+      assert.equal(parseXhtml('<!--><img src="x" onerror="alert(1)"/>-->'), '');
+    });
+
+    it('drops a markup comment inside a textarea (raw text breakout)', () => {
+      assert.equal(parseXhtml('<textarea><!-- </textarea><img src="x" onerror="alert(1)"/> --></textarea>'), '<textarea></textarea>');
+    });
+
+    it('drops a markup comment inside an iframe (raw text breakout)', () => {
+      assert.equal(parseXhtml('<iframe src="x"><!-- </iframe><img src="x" onerror="alert(1)"/> --></iframe>'), '<iframe src="x"></iframe>');
+    });
+
+    it('drops comments inside raw text even when the comment has no markup', () => {
+      assert.equal(parseXhtml('<textarea><!-- note --></textarea>'), '<textarea></textarea>');
+    });
+
+    it('drops xhtml CDATA sections containing markup (HTML bogus-comment breakout)', () => {
+      assert.equal(parseXhtml('<![CDATA[<div>]]>'), '');
+      assert.equal(parseXhtml('<![CDATA[><img src="x" onerror="alert(1)"/>]]>'), '');
+      assert.equal(parseXhtml('<div>x<![CDATA[><img src="x" onerror="alert(1)"/>]]></div>'), '<div>x</div>');
+      assert.equal(parseXhtml('<div><b>ok</b><![CDATA[><img src="x" onerror="alert(1)"/>]]></div>'), '<div><strong>ok</strong></div>');
+    });
+
+    it('keeps a safe top-level xhtml CDATA section without throwing', () => {
+      assert.equal(parseXhtml('<![CDATA[cdata]]>'), '<![CDATA[cdata]]>');
+    });
+
+    it('drops an iframe whose markup only appears after re-parse sensitive characters are stripped', () => {
+      const html = HtmlSerializer().serialize(DomParser().parse(
+        '<iframe src="x"><\uFEFF/iframe><\uFEFFimg src="x" onerror="alert(1)"></iframe>'
+      ));
+      assert.equal(html, '<iframe src="x"></iframe>');
+    });
+
+    it('sanitizes uppercase raw-text elements in xhtml', () => {
+      const customSchema = Schema({ valid_elements: '*[*]' });
+      const parser = DomParser({ validate: true }, customSchema);
+      const html = HtmlSerializer({}, customSchema).serialize(parser.parse(
+        '<IFRAME src="x">&lt;/iframe&gt;&lt;img src="x" onerror="alert(1)"/&gt;</IFRAME>', { format: 'xhtml' }
+      ));
+      const template = document.createElement('template');
+      template.innerHTML = html;
+      assert.isNull(template.content.querySelector('[onerror]'));
+      assert.lengthOf(template.content.querySelectorAll('img'), 0);
+    });
+
+    it('filters URL attributes regardless of case in xhtml', () => {
+      assert.equal(HtmlSerializer().serialize(DomParser({ validate: false }).parse(
+        '<a HREF="javascript:alert(1)">x</a>', { format: 'xhtml' }
+      )), '<a>x</a>');
+    });
+
+    it('matches schema attributes case-insensitively for HTML elements in xhtml', () => {
+      const requiredSchema = Schema({ valid_elements: 'img[!src]' });
+      const required = HtmlSerializer({}, requiredSchema).serialize(
+        DomParser({}, requiredSchema).parse('<IMG SRC="x" />', { format: 'xhtml' })
+      );
+      const t1 = document.createElement('template');
+      t1.innerHTML = required;
+      const img1 = t1.content.querySelector('img');
+      assert.isNotNull(img1, 'required attribute found regardless of case');
+      assert.equal(img1?.getAttribute('src'), 'x');
+
+      const defaultSchema = Schema({ valid_elements: 'img[src|alt=default]' });
+      const def = HtmlSerializer({}, defaultSchema).serialize(
+        DomParser({}, defaultSchema).parse('<IMG SRC="x" ALT="custom" />', { format: 'xhtml' })
+      );
+      assert.lengthOf(def.match(/alt=/gi) ?? [], 1, 'no duplicate alt');
+      const t2 = document.createElement('template');
+      t2.innerHTML = def;
+      assert.equal(t2.content.querySelector('img')?.getAttribute('alt'), 'custom');
+
+      const forcedSchema = Schema({ valid_elements: 'a[href|target~_blank]' });
+      const forced = HtmlSerializer({}, forcedSchema).serialize(
+        DomParser({}, forcedSchema).parse('<A HREF="x" TARGET="_self">y</A>', { format: 'xhtml' })
+      );
+      assert.lengthOf(forced.match(/target=/gi) ?? [], 1, 'no duplicate target');
+      const t3 = document.createElement('template');
+      t3.innerHTML = forced;
+      assert.equal(t3.content.querySelector('a')?.getAttribute('target'), '_blank');
+    });
+
+    it('leaves boundary-matching fallback elements to DOMPurify to remove (TINY-10305)', () => {
+      assert.equal(HtmlSerializer().serialize(DomParser().parse(
+        '<p>test</p><!--><iframe onload=alert(1)>-></body>-->'
+      )), '<p>test</p><!---->');
+    });
+
+    it('removes malformed escaped noscript in HTML (TINY-11019)', () => {
+      assert.equal(HtmlSerializer().serialize(DomParser().parse(
+        '<noscript>&lt;/noscript&gt;&lt;style onload=xss()&gt;&lt;/style&gt;</noscript>'
+      )), '');
+    });
+
+    it('keeps a markup comment containing an emoji', () => {
+      assert.equal(parseXhtml('<!-- <div>\u{1F600}</div> -->'), '<!-- <div>\u{1F600}</div> -->');
+    });
+
+    it('keeps a p with markup-looking text and a comment', () => {
+      assert.equal(parseXhtml('<p>Use &lt;div&gt; tags <!-- note --></p>'), '<p>Use &lt;div&gt; tags <!-- note --></p>');
+    });
+
+    it('drops a comment whose markup only appears after re-parse sensitive characters are stripped', () => {
+      assert.equal(parseXhtml('<!--\uFEFF><\uFEFFimg src=x onerror=alert(1)>-->'), '');
+    });
+
+    it('does not throw on a form whose controls shadow DOM properties', () => {
+      const parser = DomParser();
+      assert.doesNotThrow(() => {
+        parser.parse('<form><input name="tagName"><!-- <div>x</div> --></form>');
+        parser.parse('<form><input name="parentElement"><!-- <div>x</div> --></form>');
       });
     });
   });

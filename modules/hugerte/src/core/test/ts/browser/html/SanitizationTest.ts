@@ -10,8 +10,8 @@ describe('browser.hugerte.core.html.SanitizationTest', () => {
   context('Sanitize html', () => {
     const isSafari = PlatformDetection.detect().browser.isSafari();
 
-    const testHtmlSanitizer = (testCase: { input: string; expected: string; mimeType: MimeType; sanitize?: boolean }, settings: DomParserSettings = {}) => {
-      const sanitizer = getSanitizer({ sanitize: testCase.sanitize ?? true, ...settings }, Schema());
+    const testHtmlSanitizer = (testCase: { input: string; expected: string; mimeType: MimeType; sanitize?: boolean }, settings: DomParserSettings = {}, schema = Schema()) => {
+      const sanitizer = getSanitizer({ sanitize: testCase.sanitize ?? true, ...settings }, schema);
 
       const body = document.createElement('body');
       body.innerHTML = testCase.input;
@@ -103,6 +103,28 @@ describe('browser.hugerte.core.html.SanitizationTest', () => {
       mimeType: 'text/html'
     }));
 
+    // Issue #367: tables are disallowed by the schema, but thead still needs to unwrap
+    // instead of being removed with its contents (DOMPurify's default FORBID_CONTENTS
+    // includes thead while its options replace, not merge, the default list).
+    it('#367: keeps thead when tables are allowed', () => testHtmlSanitizer({
+      input: '<table><thead><tr><td>Head</td></tr></thead><tbody><tr><td>Body</td></tr></tbody></table>',
+      expected: '<table><thead><tr><td>Head</td></tr></thead><tbody><tr><td>Body</td></tr></tbody></table>',
+      mimeType: 'text/html'
+    }, { validate: true }));
+
+    it('#367: sanitizes hoisted content of disallowed svg and math', () => testHtmlSanitizer({
+      input: '<svg onload="alert(1)"><script>alert(1)</script><circle onload="alert(1)"></circle>svg text</svg>' +
+        '<math onload="alert(2)"><script>alert(2)</script><mi onload="alert(2)"></mi>math text</math><p>safe</p>',
+      expected: 'svg textmath text<p>safe</p>',
+      mimeType: 'text/html'
+    }, { validate: true }, Schema({ valid_elements: 'p,strong/b,em/i,br' })));
+
+    it('#367: disallowed raw-text elements still drop their contents', () => testHtmlSanitizer({
+      input: '<script>alert(1)</script><style>body { color: red; }</style><p>safe</p>',
+      expected: '<p>safe</p>',
+      mimeType: 'text/html'
+    }, { validate: true }, Schema({ valid_elements: 'p,strong/b,em/i,br' })));
+
     // The namespace tracker used to pop only one stale scope per call, so a
     // node that was a sibling of an inner SVG which was itself a sibling of
     // an outer SVG was incorrectly reported as being in SVG scope. That let
@@ -167,6 +189,104 @@ describe('browser.hugerte.core.html.SanitizationTest', () => {
       expected: '<svg><script>alert(1)</script><a xlink:href="javascript:alert(1)"><circle cx="50" cy="50" r="40" stroke="black" stroke-width="3" fill="red"></circle></a></svg>',
       sanitize: false
     }));
+  });
+
+  context('DOMPurify 3.5.x comment compensation', () => {
+    const sanitizeBody = (build: (body: HTMLElement) => void): HTMLElement => {
+      const sanitizer = getSanitizer({ sanitize: true }, Schema());
+      const body = document.createElement('body');
+      build(body);
+      sanitizer.sanitizeHtmlElement(body, 'text/html');
+      return body;
+    };
+
+    const testComment = (label: string, data: string, expected: string) => {
+      it(label, () => {
+        const body = sanitizeBody((body) => {
+          body.appendChild(document.createComment(data));
+        });
+        assert.equal(body.innerHTML, expected);
+      });
+    };
+
+    testComment('keeps a markup comment', ' <div class="note">keep me</div> ', '<!-- <div class="note">keep me</div> -->');
+    testComment('keeps a markup comment containing an emoji', ' <div>\u{1F600}</div> ', '<!-- <div>\u{1F600}</div> -->');
+    testComment('drops a markup comment containing a lone surrogate', ' <div>\uD800</div> ', '');
+    testComment('drops a comment whose data starts with >', '><img src=x onerror=alert(1)>', '');
+    testComment('drops a comment whose data starts with ->', '-><img src=x onerror=alert(1)>', '');
+    testComment('drops a comment whose data contains -->', 'a--><img src=x onerror=alert(1)>', '');
+    testComment('drops a comment whose data contains --!>', 'a--!>b', '');
+    testComment('drops a comment whose data ends with <!-', 'abc<!-', '');
+    testComment('drops a comment whose data starts with --> and contains markup', '--><img src=x onerror=alert(1)>', '');
+    testComment('keeps an ordinary comment', ' note ', '<!-- note -->');
+
+    it('keeps a p whose text looks like markup when it contains a comment', () => {
+      const body = sanitizeBody((body) => {
+        body.innerHTML = '<p>Use &lt;div&gt; tags <!-- note --></p>';
+      });
+      assert.equal(body.innerHTML, '<p>Use &lt;div&gt; tags <!-- note --></p>');
+    });
+
+    it('keeps a markup comment in an element whose text looks like markup', () => {
+      const body = sanitizeBody((body) => {
+        body.innerHTML = '<div>&lt;div&gt;<!-- <b>x</b> --></div>';
+      });
+      assert.equal(body.innerHTML, '<div>&lt;div&gt;<!-- <b>x</b> --></div>');
+    });
+
+    it('drops comments inside raw text and RCDATA elements', () => {
+      const body = sanitizeBody((body) => {
+        const textarea = document.createElement('textarea');
+        textarea.appendChild(document.createComment(' </textarea><img src=x onerror=alert(1)> '));
+        body.appendChild(textarea);
+      });
+      assert.equal(body.innerHTML, '<textarea></textarea>');
+    });
+
+    it('keeps a markup comment inside a template content fragment', () => {
+      const schema = Schema({ valid_elements: 'template,p,b' });
+      const sanitizer = getSanitizer({ sanitize: true }, schema);
+      const body = document.createElement('body');
+      body.innerHTML = '<template><!-- <b>keep</b> --></template>';
+      const template = body.querySelector('template') as HTMLTemplateElement;
+      assert.equal(template.innerHTML, '<!-- <b>keep</b> -->');
+      sanitizer.sanitizeHtmlElement(body, 'text/html');
+      assert.equal(template.innerHTML, '<!-- <b>keep</b> -->');
+    });
+
+    it('keeps a markup comment inside an open shadow root', () => {
+      const shadows: ShadowRoot[] = [];
+      sanitizeBody((body) => {
+        const host = document.createElement('div');
+        body.appendChild(host);
+        const shadow = host.attachShadow({ mode: 'open' });
+        shadows.push(shadow);
+        shadow.appendChild(document.createComment(' <b>keep</b> '));
+      });
+      assert.equal(shadows[0].innerHTML, '<!-- <b>keep</b> -->');
+    });
+
+    it('is not affected by host-page elements shadowing document methods', () => {
+      const img = document.createElement('img');
+      img.setAttribute('name', 'createTextNode');
+      document.body.appendChild(img);
+      try {
+        const body = sanitizeBody((body) => {
+          body.innerHTML = '<p><!-- <b>x</b> --></p>';
+        });
+        assert.equal(body.innerHTML, '<p><!-- <b>x</b> --></p>');
+      } finally {
+        img.remove();
+      }
+    });
+
+    it('does not throw or loop when a form control shadows DOM properties', () => {
+      const body = sanitizeBody((body) => {
+        body.innerHTML = '<form><input name="tagName"><!-- <div>x</div> --></form>' +
+          '<form><input name="parentElement"><!-- <div>y</div> --></form>';
+      });
+      assert.isString(body.innerHTML);
+    });
   });
 
   context('Trusted Types', () => {
