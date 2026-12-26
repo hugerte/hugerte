@@ -99,6 +99,27 @@ const getTemplateContent = (element: Element): DocumentFragment | null =>
 
 const containsNode = (root: Node, node: Node): boolean => nodeContains.call(root, node);
 
+// Case-insensitive attribute lookup for HTML elements in XHTML mode: schema attribute names are
+// lowercase while DOMPurify/XHTML keep the source case (e.g. SRC). SVG/MathML attributes are
+// case-sensitive and keep exact matching.
+const elementGetAttributeNames = window.Element.prototype.getAttributeNames;
+const elementHasAttribute = window.Element.prototype.hasAttribute;
+const elementSetAttribute = window.Element.prototype.setAttribute;
+
+const findSchemaAttributeName = (element: Element, name: string, caseInsensitive: boolean): string | undefined => {
+  if (caseInsensitive) {
+    const lcName = name.toLowerCase();
+    const names = elementGetAttributeNames.call(element) as string[];
+    for (const attrName of names) {
+      if (attrName.toLowerCase() === lcName) {
+        return attrName;
+      }
+    }
+    return undefined;
+  }
+  return elementHasAttribute.call(element, name) ? name : undefined;
+};
+
 // Elements whose content serialises as raw text (never entity-escaped), so a
 // "<" in their text also appears in their innerHTML and trips the element
 // tripwire (elements like textarea/title are RCDATA and escape on
@@ -421,18 +442,24 @@ const processNode = (node: Node, settings: DomParserSettings, schema: Schema, sc
 
   // Validate the element using the attribute rules
   if (validate && rule && !isInternalElement) {
+    const caseInsensitiveAttrs = scope === 'html';
+    const setSchemaAttr = (name: string, value: string): void => {
+      const existing = findSchemaAttributeName(element.dom, name, caseInsensitiveAttrs);
+      elementSetAttribute.call(element.dom, existing ?? name, value);
+    };
+
     // Fix the attributes for the element, unwrapping it if we have to
     Arr.each(rule.attributesForced ?? [], (attr) => {
-      Attribute.set(element, attr.name, attr.value === '{$uid}' ? `mce_${uid++}` : attr.value);
+      setSchemaAttr(attr.name, attr.value === '{$uid}' ? `mce_${uid++}` : attr.value);
     });
     Arr.each(rule.attributesDefault ?? [], (attr) => {
-      if (!Attribute.has(element, attr.name)) {
-        Attribute.set(element, attr.name, attr.value === '{$uid}' ? `mce_${uid++}` : attr.value);
+      if (findSchemaAttributeName(element.dom, attr.name, caseInsensitiveAttrs) === undefined) {
+        setSchemaAttr(attr.name, attr.value === '{$uid}' ? `mce_${uid++}` : attr.value);
       }
     });
 
     // If none of the required attributes were found then remove
-    if (rule.attributesRequired && !Arr.exists(rule.attributesRequired, (attr) => Attribute.has(element, attr))) {
+    if (rule.attributesRequired && !Arr.exists(rule.attributesRequired, (attr) => findSchemaAttributeName(element.dom, attr, caseInsensitiveAttrs) !== undefined)) {
       if (Type.isNonNullable(evt)) {
         evt.allowedTags[tagName] = false;
       } else {
