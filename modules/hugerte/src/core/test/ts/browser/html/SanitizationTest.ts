@@ -266,6 +266,20 @@ describe('browser.hugerte.core.html.SanitizationTest', () => {
       assert.equal(shadows[0].innerHTML, '<!-- <b>keep</b> -->');
     });
 
+    it('is not affected by host-page elements shadowing document methods', () => {
+      const img = document.createElement('img');
+      img.setAttribute('name', 'createTextNode');
+      document.body.appendChild(img);
+      try {
+        const body = sanitizeBody((body) => {
+          body.innerHTML = '<p><!-- <b>x</b> --></p>';
+        });
+        assert.equal(body.innerHTML, '<p><!-- <b>x</b> --></p>');
+      } finally {
+        img.remove();
+      }
+    });
+
     it('does not throw or loop when a form control shadows DOM properties', () => {
       const body = sanitizeBody((body) => {
         body.innerHTML = '<form><input name="tagName"><!-- <div>x</div> --></form>' +
