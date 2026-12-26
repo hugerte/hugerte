@@ -191,6 +191,59 @@ describe('browser.hugerte.core.html.SanitizationTest', () => {
     }));
   });
 
+  context('DOMPurify 3.5.x comment compensation', () => {
+    const sanitizeBody = (build: (body: HTMLElement) => void): HTMLElement => {
+      const sanitizer = getSanitizer({ sanitize: true }, Schema());
+      const body = document.createElement('body');
+      build(body);
+      sanitizer.sanitizeHtmlElement(body, 'text/html');
+      return body;
+    };
+
+    const testComment = (label: string, data: string, expected: string) => {
+      it(label, () => {
+        const body = sanitizeBody((body) => {
+          body.appendChild(document.createComment(data));
+        });
+        assert.equal(body.innerHTML, expected);
+      });
+    };
+
+    testComment('keeps a markup comment', ' <div class="note">keep me</div> ', '<!-- <div class="note">keep me</div> -->');
+    testComment('keeps a markup comment containing an emoji', ' <div>\u{1F600}</div> ', '<!-- <div>\u{1F600}</div> -->');
+    testComment('drops a markup comment containing a lone surrogate', ' <div>\uD800</div> ', '');
+    testComment('drops a comment whose data starts with >', '><img src=x onerror=alert(1)>', '');
+    testComment('drops a comment whose data starts with ->', '-><img src=x onerror=alert(1)>', '');
+    testComment('drops a comment whose data contains -->', 'a--><img src=x onerror=alert(1)>', '');
+    testComment('drops a comment whose data contains --!>', 'a--!>b', '');
+    testComment('drops a comment whose data ends with <!-', 'abc<!-', '');
+    testComment('drops a comment whose data starts with --> and contains markup', '--><img src=x onerror=alert(1)>', '');
+    testComment('keeps an ordinary comment', ' note ', '<!-- note -->');
+
+    it('keeps a p whose text looks like markup when it contains a comment', () => {
+      const body = sanitizeBody((body) => {
+        body.innerHTML = '<p>Use &lt;div&gt; tags <!-- note --></p>';
+      });
+      assert.equal(body.innerHTML, '<p>Use &lt;div&gt; tags <!-- note --></p>');
+    });
+
+    it('keeps a markup comment in an element whose text looks like markup', () => {
+      const body = sanitizeBody((body) => {
+        body.innerHTML = '<div>&lt;div&gt;<!-- <b>x</b> --></div>';
+      });
+      assert.equal(body.innerHTML, '<div>&lt;div&gt;<!-- <b>x</b> --></div>');
+    });
+
+    it('drops comments inside raw text and RCDATA elements', () => {
+      const body = sanitizeBody((body) => {
+        const textarea = document.createElement('textarea');
+        textarea.appendChild(document.createComment(' </textarea><img src=x onerror=alert(1)> '));
+        body.appendChild(textarea);
+      });
+      assert.equal(body.innerHTML, '<textarea></textarea>');
+    });
+  });
+
   context('Trusted Types', () => {
     // Under a trusted-types CSP every extra policy creation is a violation, and HugeRTE never uses the TrustedHTML DOMPurify returns
     const countPolicyCreations = (action: () => void): number => {

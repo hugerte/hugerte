@@ -23,20 +23,31 @@ const internalElementAttr = 'data-mce-type';
 // ---------------------------------------------------------------------------
 // mXSS tripwire compensation
 // ---------------------------------------------------------------------------
-// The probes below are the same ones DOMPurify 3.4.x (MPL-2.0 OR Apache-2.0) applies internally
-// when SAFE_FOR_XML is enabled (see node_modules/dompurify/dist/purify.cjs.js,
-// the ELEMENT_MARKUP_PROBE / COMMENT_MARKUP_PROBE constants used by
-// _isUnsafeNode and _sanitizeAttributes). We deliberately leave SAFE_FOR_XML
-// at its default (true) so the tripwires stay active, and compensate below
-// for the *legitimate* content the tripwires would otherwise strip:
+// The probes below mirror the ones DOMPurify 3.5.x (MPL-2.0 OR Apache-2.0) applies internally
+// when SAFE_FOR_XML is enabled (see node_modules/dompurify/dist/purify.cjs.js, the
+// ELEMENT_MARKUP_PROBE / COMMENT_UNSAFE constants used by _isMalformedElement,
+// _isUnsafeNode and _isUnsafeAttributeValue). SAFE_FOR_XML is set explicitly below so the
+// tripwires stay active, and we compensate below for the *legitimate* content the
+// tripwires would otherwise strip:
 //   1. comments whose data contains markup-like sequences
 //   2. allowlisted <script>/<style> code whose text contains "<"
 //   3. <iframe> fallback text that looks like markup (shell kept, text dropped)
-// Attribute values containing "-->", "] >" or "</script|style|iframe..." are
+// Attribute values containing "-->", "] ]" or "</script|style|iframe..." are
 // intentionally not compensated - removing them is the desired hardening.
 
 const elementMarkupProbe = /<[/\w!]/g;
 const commentMarkupProbe = /<[/\w]/g;
+// DOMPurify 3.5.0 widened its comment tripwire (COMMENT_UNSAFE) beyond the narrow markup probe:
+// it also condemns comment data with a leading ">" or "->", an embedded "-->" or "--!>", or a
+// trailing "<!-". Such data ends the comment early or reopens it on re-parse, so it must never
+// be compensated. DOMPurify 3.5.2 also made its IN_PLACE pre-pass actually remove comments
+// matching the markup probe before any hook runs, so comment compensation happens before
+// purify.sanitize() rather than in the hook (see compensateCommentsBeforeSanitize).
+const commentResidualProbe = /^-?>|--!?>|<!-$/;
+// Comments inside raw-text/RCDATA elements cannot be compensated: their serialised form is
+// read back as raw text, so a compensated comment whose data contains e.g. "</textarea>"
+// would close the element on re-parse and turn the rest into live markup.
+const rawOrRcdataElements = Tools.makeMap('script,style,iframe,noscript,noembed,noframes,xmp,plaintext,textarea,title');
 
 const probeMatches = (probe: RegExp, value: string): boolean => {
   // The probes carry the /g flag; reset the sticky lastIndex so repeated
@@ -53,7 +64,9 @@ const probeMatches = (probe: RegExp, value: string): boolean => {
 // re-parses as a live iframe once the character is stripped, because
 // '<!--\uFEFF>' becomes '<!-->' (an abruptly closed empty comment). Such
 // comments are never compensated - they are left for the tripwire to remove.
-const reparseSensitiveChar = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF\uFFF0-\uFFFB\uD800-\uDFFF]/;
+// The /u flag makes the surrogate range match only *unpaired* surrogates, so valid astral
+// characters (e.g. emoji) in markup comments are not treated as re-parse sensitive.
+const reparseSensitiveChar = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF\uFFF0-\uFFFB\uD800-\uDFFF]/u;
 
 // Elements whose content serialises as raw text (never entity-escaped), so a
 // "<" in their text also appears in their innerHTML and trips the element
@@ -82,7 +95,7 @@ const getTextContent = (node: Node): string => node.textContent ?? '';
 const restoreSavedNodeContent = (node: Node): void => {
   const saved = savedNodeContent.get(node);
   if (Type.isString(saved)) {
-    if (NodeType.isComment(node) || NodeType.isCData(node)) {
+    if (NodeType.isCData(node)) {
       node.nodeValue = saved;
     } else if (NodeType.isElement(node)) {
       node.textContent = saved;
@@ -90,19 +103,112 @@ const restoreSavedNodeContent = (node: Node): void => {
   }
 };
 
-// DOMPurify removes an element with no element children when both its
-// textContent and its innerHTML look like markup. Compensate for the
-// legitimate cases: allowlisted <script>/<style> code is saved, emptied for
-// the duration of the tripwire check and restored afterwards; <iframe>
-// fallback text is dropped while keeping the element shell. For other
-// elements the markup-like text can only come from a CDATA section (plain
-// text is entity-escaped on serialisation, so it never trips the innerHTML
-// probe) - CDATA is inert raw data, so it is saved, emptied and restored.
+// Pad conditional comments with a leading space when they aren't allowed, so their data
+// cannot be read as a conditional comment on re-parse. The padded value is what must be
+// saved and restored (padding is idempotent: a leading space stops the /^\[if/ test).
+const padConditionalComment = (comment: Comment, settings: DomParserSettings): void => {
+  const commentValue = comment.nodeValue ?? '';
+  if (!settings.allow_conditional_comments && /^\[if/i.test(commentValue)) {
+    comment.nodeValue = ' ' + commentValue;
+  }
+};
+
+const hasRawOrRcdataAncestor = (node: Node, root: Node): boolean => {
+  let parent: Element | null = node.parentElement;
+  while (Type.isNonNullable(parent)) {
+    if (Obj.has(rawOrRcdataElements, parent.tagName.toLowerCase())) {
+      return true;
+    }
+    if (parent === root) {
+      break;
+    }
+    parent = parent.parentElement;
+  }
+  return false;
+};
+
+// Comments that DOMPurify's comment tripwire would strip but which are legitimate content:
+// markup-bearing comments (e.g. '<!-- <div>keep</div> -->' or conditional comments) with no
+// residual comment-closing data, no re-parse sensitive characters, and not inside a raw-text
+// or RCDATA element.
+const isCompensableComment = (comment: Comment, body: HTMLElement): boolean => {
+  const data = comment.data;
+  return probeMatches(commentMarkupProbe, data)
+    && !commentResidualProbe.test(data)
+    && !reparseSensitiveChar.test(data)
+    && !hasRawOrRcdataAncestor(comment, body);
+};
+
+interface SavedComment {
+  readonly placeholder: Text;
+  readonly comment: Comment;
+}
+
+// DOMPurify 3.5.2's IN_PLACE pre-pass removes comments matching the markup probe before any
+// hook runs (up to 3.5.1 that pre-pass called Element.prototype.remove on the Comment, which
+// threw and was swallowed, so in-hook compensation happened to work). Replace every
+// surviving comment with an empty text placeholder before the sanitize walk, so that:
+// - comments we want to keep survive to be restored after a successful sanitize;
+// - the pre-pass and the comment tripwire never see them;
+// - no "<!--" remains in innerHTML during the walk, where it would otherwise make a parent
+//   element whose text contains markup-like sequences trip the element probe (removing the
+//   whole parent, or the root body);
+// Comments that DOMPurify would remove (markup probe without being compensable, or widened
+// COMMENT_UNSAFE residual data) are dropped here and not restored.
+const compensateCommentsBeforeSanitize = (body: HTMLElement, settings: DomParserSettings): SavedComment[] => {
+  const saved: SavedComment[] = [];
+  const walker = document.createTreeWalker(body, NodeFilter.SHOW_COMMENT);
+  const comments: Comment[] = [];
+  let current: Node | null = walker.nextNode();
+  while (Type.isNonNullable(current)) {
+    comments.push(current as Comment);
+    current = walker.nextNode();
+  }
+
+  for (const comment of comments) {
+    padConditionalComment(comment, settings);
+    const data = comment.data;
+    if (probeMatches(commentMarkupProbe, data)) {
+      if (isCompensableComment(comment, body)) {
+        const placeholder = document.createTextNode('');
+        comment.replaceWith(placeholder);
+        saved.push({ placeholder, comment });
+      } else {
+        comment.remove();
+      }
+    } else if (commentResidualProbe.test(data)) {
+      comment.remove();
+    } else {
+      // Ordinary comment: park it as a placeholder so it cannot contribute "<!--" to a
+      // parent's innerHTML during the walk.
+      const placeholder = document.createTextNode('');
+      comment.replaceWith(placeholder);
+      saved.push({ placeholder, comment });
+    }
+  }
+
+  return saved;
+};
+
+const restoreSavedComments = (body: HTMLElement, saved: SavedComment[]): void => {
+  for (const { placeholder, comment } of saved) {
+    if (body.contains(placeholder)) {
+      placeholder.replaceWith(comment);
+    }
+  }
+};
+
+// DOMPurify removes an element with no element children when its textContent looks like
+// markup. Compensate for the legitimate cases: allowlisted <script>/<style> code is saved,
+// emptied for the duration of the tripwire check and restored afterwards; <iframe> fallback
+// text is dropped while keeping the element shell. For other elements the markup-like text
+// can only come from a CDATA section - CDATA is inert raw data, so it is saved, emptied and
+// restored (never inside raw-text/RCDATA elements, where a CDATA payload could close the
+// element on re-serialisation, and never when it contains "]]>").
 const compensateRawTextElement = (element: Element, tagName: string): void => {
   const textContent = getTextContent(element);
   if (element.hasChildNodes() && !Type.isNonNullable(element.firstElementChild)
-      && probeMatches(elementMarkupProbe, textContent)
-      && probeMatches(elementMarkupProbe, element.innerHTML)) {
+      && probeMatches(elementMarkupProbe, textContent)) {
     if (Obj.has(codeElements, tagName) && !new RegExp(`</${tagName}`, 'i').test(textContent)) {
       // Keep the allowlisted code, unless it could prematurely close the
       // element again on re-serialisation (e.g. '</script>' inside a script
@@ -114,13 +220,15 @@ const compensateRawTextElement = (element: Element, tagName: string): void => {
       // contains comment-boundary/document-closing sequences, in which case
       // the element is left for the tripwire to remove entirely
       Remove.empty(SugarElement.fromDom(element));
-    } else {
-      // The markup probe on innerHTML can only be satisfied by CDATA
-      // children in this situation - neutralise them for the tripwire check
-      // and restore their data afterwards (unless re-parse sensitive)
+    } else if (!Obj.has(rawOrRcdataElements, tagName) && probeMatches(elementMarkupProbe, element.innerHTML)) {
+      // The markup probe on innerHTML can only be satisfied by CDATA children in this
+      // situation - neutralise them for the tripwire check and restore their data
+      // afterwards (unless re-parse sensitive). Raw-text/RCDATA elements are excluded:
+      // their CDATA children could close the element on re-serialisation.
       for (const child of Array.from(element.childNodes)) {
         const childValue = child.nodeValue ?? '';
-        if (NodeType.isCData(child) && probeMatches(elementMarkupProbe, childValue) && !reparseSensitiveChar.test(childValue)) {
+        if (NodeType.isCData(child) && probeMatches(elementMarkupProbe, childValue)
+            && !reparseSensitiveChar.test(childValue) && !/\]\]>/.test(childValue)) {
           savedNodeContent.set(child, childValue);
           child.nodeValue = '';
         }
@@ -134,23 +242,9 @@ const processNode = (node: Node, settings: DomParserSettings, schema: Schema, sc
   const validate = settings.validate;
 
   if (node.nodeType === NodeTypes.COMMENT) {
-    const commentValue = node.nodeValue ?? '';
-
-    // Pad conditional comments if they aren't allowed
-    if (!settings.allow_conditional_comments && /^\[if/i.test(commentValue)) {
-      node.nodeValue = ' ' + commentValue;
-    }
-
-    // Tripwire compensation: DOMPurify removes any comment whose data matches
-    // the comment markup probe (e.g. '<!-- <div class="note">keep me</div> -->'
-    // or '<!--[if IE]><p>ie only</p><![endif]-->'). Temporarily empty such
-    // comments so they survive the probe, restore their data afterwards. A
-    // comment whose data also contains a re-parse sensitive character is NOT
-    // compensated - that is the ZWNBSP comment-mXSS family and must be removed.
-    if (Type.isNonNullable(evt) && probeMatches(commentMarkupProbe, node.nodeValue ?? '') && !reparseSensitiveChar.test(node.nodeValue ?? '')) {
-      savedNodeContent.set(node, node.nodeValue ?? '');
-      node.nodeValue = '';
-    }
+    // In the DOMPurify path comments are padded and compensated before the sanitize walk;
+    // this remains for the sanitize: false path.
+    padConditionalComment(node as Comment, settings);
   }
 
   const lcTagName = evt?.tagName ?? node.nodeName.toLowerCase();
@@ -163,7 +257,15 @@ const processNode = (node: Node, settings: DomParserSettings, schema: Schema, sc
   }
 
   // Just leave non-elements such as text and comments up to dompurify
-  if (node.nodeType !== NodeTypes.ELEMENT || lcTagName === 'body') {
+  if (node.nodeType !== NodeTypes.ELEMENT) {
+    return;
+  }
+  if (lcTagName === 'body') {
+    // The root can carry CDATA children (xhtml), which would otherwise trip the element
+    // probe on the root itself.
+    if (Type.isNonNullable(evt)) {
+      compensateRawTextElement(node as Element, lcTagName);
+    }
     return;
   }
 
@@ -373,10 +475,10 @@ const getPurifyConfig = (settings: DomParserSettings, mimeType: DOMParserSupport
     // We sanitize in place and never read the returned TrustedHTML, so don't let every
     // DOMPurify instance try to register its own "dompurify" Trusted Types policy
     TRUSTED_TYPES_POLICY: null,
-    // SAFE_FOR_XML is intentionally left at its DOMPurify default (true): it
-    // powers the mXSS tripwires that strip ZWNBSP-based comment mXSS (see
-    // issue #203). The legitimate content the tripwires would otherwise remove
-    // is compensated for in processNode/restoreSavedNodeContent above.
+    // Keep the SAFE_FOR_XML mXSS tripwires explicitly active: they strip ZWNBSP-based
+    // comment mXSS (see issue #203). The legitimate content they would otherwise remove is
+    // compensated for in compensateCommentsBeforeSanitize/compensateRawTextElement above.
+    SAFE_FOR_XML: true
   };
   const config = { ...basePurifyConfig };
 
@@ -395,8 +497,9 @@ const getPurifyConfig = (settings: DomParserSettings, mimeType: DOMParserSupport
 };
 
 const sanitizeNamespaceElement = (ele: Element) => {
-  // xlink:href used to be the way to do links in SVG 1.x https://developer.mozilla.org/en-US/docs/Web/SVG/Attribute/xlink:href
-  const xlinkAttrs = [ 'type', 'href', 'role', 'arcrole', 'title', 'show', 'actuate', 'label', 'from', 'to' ].map((name) => `xlink:${name}`);
+  // USE_PROFILES supplies the SVG allow-list (xlink:href/xlink:title included) and replaces
+  // ALLOWED_ATTR. Passing an explicit ALLOWED_ATTR alongside it is ignored and makes
+  // DOMPurify (3.4.18+) warn on every call, so it is omitted deliberately.
   const config: Config = {
     IN_PLACE: true,
     USE_PROFILES: {
@@ -404,7 +507,6 @@ const sanitizeNamespaceElement = (ele: Element) => {
       svg: true,
       svgFilters: true
     },
-    ALLOWED_ATTR: xlinkAttrs,
     TRUSTED_TYPES_POLICY: null
   };
 
@@ -419,9 +521,26 @@ const getSanitizer = (settings: DomParserSettings, schema: Schema): Sanitizer =>
   if (settings.sanitize) {
     const purify = setupPurify(settings, schema, namespaceTracker);
     const sanitizeHtmlElement = (body: HTMLElement, mimeType: MimeType) => {
-      purify.sanitize(body, getPurifyConfig(settings, mimeType));
-      purify.removed = [];
-      namespaceTracker.reset();
+      const savedComments = compensateCommentsBeforeSanitize(body, settings);
+      try {
+        purify.sanitize(body, getPurifyConfig(settings, mimeType));
+        restoreSavedComments(body, savedComments);
+      } catch (e) {
+        // Fail closed: never restore comments on failure, and empty the body so no
+        // unsanitised content remains. Element.prototype.replaceChildren is called directly
+        // so a clobbered element property (e.g. <form><input name="replaceChildren">) cannot
+        // shadow it. This also covers DOMPurify's post-walk discarded-node throw, which sits
+        // outside its own fail-closed try block.
+        try {
+          window.Element.prototype.replaceChildren.call(body);
+        } catch {
+          // ignore: the body is not an Element
+        }
+        throw e;
+      } finally {
+        purify.removed = [];
+        namespaceTracker.reset();
+      }
     };
 
     return {
@@ -430,19 +549,21 @@ const getSanitizer = (settings: DomParserSettings, schema: Schema): Sanitizer =>
     };
   } else {
     const sanitizeHtmlElement = (body: HTMLElement, _mimeType: MimeType) => {
-      // eslint-disable-next-line no-bitwise
-      const nodeIterator = document.createNodeIterator(body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT | NodeFilter.SHOW_TEXT);
-      let node;
-      while ((node = nodeIterator.nextNode())) {
-        const currentScope = namespaceTracker.track(node);
+      try {
+        // eslint-disable-next-line no-bitwise
+        const nodeIterator = document.createNodeIterator(body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT | NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = nodeIterator.nextNode())) {
+          const currentScope = namespaceTracker.track(node);
 
-        processNode(node, settings, schema, currentScope);
-        if (NodeType.isElement(node)) {
-          filterAttributes(node, settings, schema, currentScope);
+          processNode(node, settings, schema, currentScope);
+          if (NodeType.isElement(node)) {
+            filterAttributes(node, settings, schema, currentScope);
+          }
         }
+      } finally {
+        namespaceTracker.reset();
       }
-
-      namespaceTracker.reset();
     };
 
     const sanitizeNamespaceElement = Fun.noop;
