@@ -331,8 +331,11 @@ const compensateRawTextElement = (element: Element, tagName: string, mimeType: M
   const strippedText = stripReparseSensitive(textContent);
   const rawMarkup = probeMatches(elementMarkupProbe, textContent);
   const strippedMarkup = probeMatches(elementMarkupProbe, strippedText);
+  // DOMPurify lowercases tag names in text/html (transformCaseFunc), so its lowercase
+  // tripwire tables always see HTML tags; in xhtml the source case is kept, so only
+  // already-lowercase tags match them.
   const originalTag = getTagName(element);
-  const lowercaseTag = originalTag === originalTag.toLowerCase();
+  const tripwireSeesTag = mimeType === 'text/html' || originalTag === originalTag.toLowerCase();
 
   if (element.hasChildNodes() && !Type.isNonNullable(element.firstElementChild) && (rawMarkup || strippedMarkup)) {
     if (Obj.has(codeElements, tagName)) {
@@ -343,7 +346,7 @@ const compensateRawTextElement = (element: Element, tagName: string, mimeType: M
         // re-serialisation (e.g. '</script>' inside a script node built programmatically).
         savedNodeContent.set(element, textContent);
         Remove.empty(SugarElement.fromDom(element));
-      } else if (!rawMarkup || !lowercaseTag) {
+      } else if (!rawMarkup || !tripwireSeesTag) {
         // Obfuscated closing sequence or non-lowercase tag (DOMPurify's tripwire uses
         // lowercase tag names and unstripped text, so it would not see this): drop the code.
         Remove.empty(SugarElement.fromDom(element));
@@ -358,7 +361,7 @@ const compensateRawTextElement = (element: Element, tagName: string, mimeType: M
       const innerHtmlMatches = mimeType === 'application/xhtml+xml' || probeMatches(elementMarkupProbe, element.innerHTML);
       const obfuscatedOnly = strippedMarkup && !rawMarkup;
       const canCompensate = innerHtmlMatches || obfuscatedOnly;
-      if (canCompensate && (!(rawMarkup && reparseBoundaryProbe.test(textContent)) || !lowercaseTag)) {
+      if (canCompensate && (!(rawMarkup && reparseBoundaryProbe.test(textContent)) || !tripwireSeesTag)) {
         Remove.empty(SugarElement.fromDom(element));
       }
     }
