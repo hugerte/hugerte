@@ -1614,6 +1614,38 @@ describe('browser.hugerte.core.html.DomParserTest', () => {
     });
   });
 
+  context('DOMPurify 3.5.x comment and CDATA hardening', () => {
+    const parseXhtml = (html: string) => HtmlSerializer().serialize(DomParser().parse(html, { format: 'xhtml' }));
+
+    it('drops a comment whose data starts with > instead of compensating it', () => {
+      assert.equal(parseXhtml('<!--><img src="x" onerror="alert(1)"/>-->'), '');
+    });
+
+    it('drops a markup comment inside a textarea (raw text breakout)', () => {
+      assert.equal(parseXhtml('<textarea><!-- </textarea><img src="x" onerror="alert(1)"/> --></textarea>'), '<textarea></textarea>');
+    });
+
+    it('drops a markup comment inside an iframe (raw text breakout)', () => {
+      assert.equal(parseXhtml('<iframe src="x"><!-- </iframe><img src="x" onerror="alert(1)"/> --></iframe>'), '<iframe src="x"></iframe>');
+    });
+
+    it('does not drop comments inside raw text when the comment has no markup', () => {
+      assert.equal(parseXhtml('<textarea><!-- note --></textarea>'), '<textarea><!-- note --></textarea>');
+    });
+
+    it('keeps a top-level xhtml CDATA section without throwing', () => {
+      assert.equal(parseXhtml('<![CDATA[<div>]]>'), '<![CDATA[<div>]]>');
+    });
+
+    it('keeps a markup comment containing an emoji', () => {
+      assert.equal(parseXhtml('<!-- <div>\u{1F600}</div> -->'), '<!-- <div>\u{1F600}</div> -->');
+    });
+
+    it('keeps a p with markup-looking text and a comment', () => {
+      assert.equal(parseXhtml('<p>Use &lt;div&gt; tags <!-- note --></p>'), '<p>Use &lt;div&gt; tags <!-- note --></p>');
+    });
+  });
+
   context('TINY-9600: sanitize: false with unsafe input', () => {
     const getNoSanitizeParser = (settings: DomParserSettings, schema: Schema): DomParser =>
       DomParser({ ...settings, sanitize: false }, schema);
