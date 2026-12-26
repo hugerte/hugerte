@@ -1672,6 +1672,36 @@ describe('browser.hugerte.core.html.DomParserTest', () => {
       )), '<a>x</a>');
     });
 
+    it('matches schema attributes case-insensitively for HTML elements in xhtml', () => {
+      const requiredSchema = Schema({ valid_elements: 'img[!src]' });
+      const required = HtmlSerializer({}, requiredSchema).serialize(
+        DomParser({}, requiredSchema).parse('<IMG SRC="x" />', { format: 'xhtml' })
+      );
+      const t1 = document.createElement('template');
+      t1.innerHTML = required;
+      const img1 = t1.content.querySelector('img');
+      assert.isNotNull(img1, 'required attribute found regardless of case');
+      assert.equal(img1?.getAttribute('src'), 'x');
+
+      const defaultSchema = Schema({ valid_elements: 'img[src|alt=default]' });
+      const def = HtmlSerializer({}, defaultSchema).serialize(
+        DomParser({}, defaultSchema).parse('<IMG SRC="x" ALT="custom" />', { format: 'xhtml' })
+      );
+      assert.lengthOf(def.match(/alt=/gi) ?? [], 1, 'no duplicate alt');
+      const t2 = document.createElement('template');
+      t2.innerHTML = def;
+      assert.equal(t2.content.querySelector('img')?.getAttribute('alt'), 'custom');
+
+      const forcedSchema = Schema({ valid_elements: 'a[href|target~_blank]' });
+      const forced = HtmlSerializer({}, forcedSchema).serialize(
+        DomParser({}, forcedSchema).parse('<A HREF="x" TARGET="_self">y</A>', { format: 'xhtml' })
+      );
+      assert.lengthOf(forced.match(/target=/gi) ?? [], 1, 'no duplicate target');
+      const t3 = document.createElement('template');
+      t3.innerHTML = forced;
+      assert.equal(t3.content.querySelector('a')?.getAttribute('target'), '_blank');
+    });
+
     it('removes malformed escaped noscript in HTML (TINY-11019)', () => {
       assert.equal(HtmlSerializer().serialize(DomParser().parse(
         '<noscript>&lt;/noscript&gt;&lt;style onload=xss()&gt;&lt;/style&gt;</noscript>'

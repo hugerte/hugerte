@@ -148,11 +148,14 @@ const register = (htmlParser: DomParser, settings: DomSerializerSettings, dom: D
       if (settings.preserve_cdata && value?.indexOf('[CDATA[') === 0) {
         const raw = value.replace(/^\[CDATA\[|\]\]$/g, '');
         const decoded = dom.decode(raw);
-        // A CDATA section cannot contain "]]>": an early terminator would end the CDATA section
-        // and leave the rest as live markup on re-parse. Keep the node as a comment when the
-        // raw or decoded payload would break out (entities can introduce "]]>" only after
-        // decoding).
-        if (raw.indexOf(']]>') === -1 && decoded.indexOf(']]>') === -1) {
+        // A CDATA section cannot contain "]]>", and when the serialised "<![CDATA[...]]>" is
+        // re-parsed as HTML it is a bogus comment that ends at the first ">": anything after
+        // that ">" (e.g. "<img onerror>") would become live markup. Keep the node as a comment
+        // when the raw or decoded payload contains "]]>" or when "<" follows the first ">".
+        const firstGt = decoded.indexOf('>');
+        const safe = raw.indexOf(']]>') === -1 && decoded.indexOf(']]>') === -1
+          && (firstGt === -1 || decoded.indexOf('<', firstGt + 1) === -1);
+        if (safe) {
           node.name = '#cdata';
           node.type = 4;
           node.value = decoded;
