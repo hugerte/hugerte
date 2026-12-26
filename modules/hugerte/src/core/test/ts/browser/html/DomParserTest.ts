@@ -1051,7 +1051,10 @@ describe('browser.hugerte.core.html.DomParserTest', () => {
         assert.equal(serializedHtml, '<div><!--[CDATA[<!--x----><!--y-->--&gt;]]&gt;</div>');
 
         const serializedXHtml = serializer.serialize(parser.parse('<div><![CDATA[<!--x--><!--y-->--><!--]]></div>', { format: 'xhtml' }));
-        assert.equal(serializedXHtml, '<div><![CDATA[<!--x--><!--y-->--><!--]]></div>');
+        // With sanitization enabled, CDATA containing markup is dropped: in HTML a CDATA
+        // section is parsed as a bogus comment that ends at the first ">", so markup inside
+        // it would become live.
+        assert.equal(serializedXHtml, scenario.isSanitizeEnabled ? '<div></div>' : '<div><![CDATA[<!--x--><!--y-->--><!--]]></div>');
       });
 
       it('TINY-7756: Parsing invalid nested children', () => {
@@ -1629,12 +1632,50 @@ describe('browser.hugerte.core.html.DomParserTest', () => {
       assert.equal(parseXhtml('<iframe src="x"><!-- </iframe><img src="x" onerror="alert(1)"/> --></iframe>'), '<iframe src="x"></iframe>');
     });
 
-    it('does not drop comments inside raw text when the comment has no markup', () => {
-      assert.equal(parseXhtml('<textarea><!-- note --></textarea>'), '<textarea><!-- note --></textarea>');
+    it('drops comments inside raw text even when the comment has no markup', () => {
+      assert.equal(parseXhtml('<textarea><!-- note --></textarea>'), '<textarea></textarea>');
     });
 
-    it('keeps a top-level xhtml CDATA section without throwing', () => {
-      assert.equal(parseXhtml('<![CDATA[<div>]]>'), '<![CDATA[<div>]]>');
+    it('drops xhtml CDATA sections containing markup (HTML bogus-comment breakout)', () => {
+      assert.equal(parseXhtml('<![CDATA[<div>]]>'), '');
+      assert.equal(parseXhtml('<![CDATA[><img src="x" onerror="alert(1)"/>]]>'), '');
+      assert.equal(parseXhtml('<div>x<![CDATA[><img src="x" onerror="alert(1)"/>]]></div>'), '<div>x</div>');
+      assert.equal(parseXhtml('<div><b>ok</b><![CDATA[><img src="x" onerror="alert(1)"/>]]></div>'), '<div><strong>ok</strong></div>');
+    });
+
+    it('keeps a safe top-level xhtml CDATA section without throwing', () => {
+      assert.equal(parseXhtml('<![CDATA[cdata]]>'), '<![CDATA[cdata]]>');
+    });
+
+    it('drops an iframe whose markup only appears after re-parse sensitive characters are stripped', () => {
+      const html = HtmlSerializer().serialize(DomParser().parse(
+        '<iframe src="x"><\uFEFF/iframe><\uFEFFimg src="x" onerror="alert(1)"></iframe>'
+      ));
+      assert.equal(html, '<iframe src="x"></iframe>');
+    });
+
+    it('sanitizes uppercase raw-text elements in xhtml', () => {
+      const customSchema = Schema({ valid_elements: '*[*]' });
+      const parser = DomParser({ validate: true }, customSchema);
+      const html = HtmlSerializer({}, customSchema).serialize(parser.parse(
+        '<IFRAME src="x">&lt;/iframe&gt;&lt;img src="x" onerror="alert(1)"/&gt;</IFRAME>', { format: 'xhtml' }
+      ));
+      const template = document.createElement('template');
+      template.innerHTML = html;
+      assert.isNull(template.content.querySelector('[onerror]'));
+      assert.lengthOf(template.content.querySelectorAll('img'), 0);
+    });
+
+    it('filters URL attributes regardless of case in xhtml', () => {
+      assert.equal(HtmlSerializer().serialize(DomParser({ validate: false }).parse(
+        '<a HREF="javascript:alert(1)">x</a>', { format: 'xhtml' }
+      )), '<a>x</a>');
+    });
+
+    it('removes malformed escaped noscript in HTML (TINY-11019)', () => {
+      assert.equal(HtmlSerializer().serialize(DomParser().parse(
+        '<noscript>&lt;/noscript&gt;&lt;style onload=xss()&gt;&lt;/style&gt;</noscript>'
+      )), '');
     });
 
     it('keeps a markup comment containing an emoji', () => {

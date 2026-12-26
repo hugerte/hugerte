@@ -178,36 +178,50 @@ const isCompensableComment = (comment: Comment, root: Node, data: string): boole
     && !reparseSensitiveChar.test(data)
     && !hasRawOrRcdataAncestor(comment, root);
 
-interface SavedComment {
+// Cached Document methods and node filter constants: the pre-walk runs before DOMPurify's
+// clobbering defence and host-page elements can shadow document.createTreeWalker /
+// document.createTextNode through named properties ([LegacyOverrideBuiltins]).
+const documentCreateTreeWalker = window.Document.prototype.createTreeWalker;
+const documentCreateTextNode = window.Document.prototype.createTextNode;
+const ownerDocumentGetter = lookupGetter(window.Node.prototype, 'ownerDocument');
+const SHOW_ELEMENT = 1;
+const SHOW_CDATA_SECTION = 8;
+const SHOW_COMMENT = 128;
+
+const getOwnerDocument = (node: Node): Document =>
+  Type.isFunction(ownerDocumentGetter) ? ownerDocumentGetter.call(node) as Document : (node.ownerDocument ?? window.document);
+
+interface SavedNode {
   readonly placeholder: Text;
-  readonly comment: Comment;
+  readonly node: Comment | CDATASection;
   readonly root: Node;
 }
 
-interface CollectedComment {
-  readonly comment: Comment;
+interface CollectedNode {
+  readonly node: Comment | CDATASection;
   readonly root: Node;
 }
 
 // TreeWalker does not enter <template> content or open shadow roots, both of which DOMPurify
-// sanitises, so collect those subtrees explicitly.
-const collectComments = (root: Node, out: CollectedComment[]): void => {
+// sanitises, so collect those subtrees explicitly. CDATA sections are collected too: DOMPurify
+// allows them through, and when serialised in HTML a CDATA section is parsed as a bogus comment
+// that ends at the first '>', so markup inside one becomes live.
+const collectSpecialNodes = (root: Node, out: CollectedNode[]): void => {
+  const ownerDoc = getOwnerDocument(root);
   // eslint-disable-next-line no-bitwise
-  const walker = window.document.createTreeWalker(root, window.NodeFilter.SHOW_ELEMENT | window.NodeFilter.SHOW_COMMENT);
+  const walker = documentCreateTreeWalker.call(ownerDoc, root, SHOW_ELEMENT | SHOW_COMMENT | SHOW_CDATA_SECTION) as TreeWalker;
   let current: Node | null = walker.nextNode();
   while (Type.isNonNullable(current)) {
-    const nodeType = current.nodeType;
-    if (nodeType === NodeTypes.COMMENT) {
-      out.push({ comment: current as Comment, root });
-    } else if (nodeType === NodeTypes.ELEMENT) {
-      const element = current as Element;
-      const templateContent = getTemplateContent(element);
+    if (NodeType.isComment(current) || NodeType.isCData(current)) {
+      out.push({ node: current, root });
+    } else if (NodeType.isElement(current)) {
+      const templateContent = getTemplateContent(current);
       if (Type.isNonNullable(templateContent)) {
-        collectComments(templateContent, out);
+        collectSpecialNodes(templateContent, out);
       }
-      const shadowRoot = getShadowRoot(element);
+      const shadowRoot = getShadowRoot(current);
       if (Type.isNonNullable(shadowRoot)) {
-        collectComments(shadowRoot, out);
+        collectSpecialNodes(shadowRoot, out);
       }
     }
     current = walker.nextNode();
@@ -217,47 +231,69 @@ const collectComments = (root: Node, out: CollectedComment[]): void => {
 // DOMPurify 3.5.2's IN_PLACE pre-pass removes comments matching the markup probe before any
 // hook runs (up to 3.5.1 that pre-pass called Element.prototype.remove on the Comment, which
 // threw and was swallowed, so in-hook compensation happened to work). Replace every
-// surviving comment with an empty text placeholder before the sanitize walk, so that:
-// - comments we want to keep survive to be restored after a successful sanitize;
-// - the pre-pass and the comment tripwire never see them;
-// - no "<!--" remains in innerHTML during the walk, where it would otherwise make a parent
-//   element whose text contains markup-like sequences trip the element probe (removing the
-//   whole parent, or the root body);
+// surviving comment/CDATA node with an empty text placeholder before the sanitize walk, so:
+// - nodes we want to keep are restored after a successful sanitize;
+// - the pre-pass, the comment tripwire and DOMPurify's element probes never see them;
+// - no "<!--" or "<![CDATA[" remains in innerHTML during the walk, where it would otherwise
+//   make a parent element whose text contains markup-like sequences trip the element probe.
 // Comments that DOMPurify would remove (markup probe without being compensable, or widened
 // COMMENT_UNSAFE residual data), and comments that would become unsafe after re-parse
-// sensitive characters are stripped, are dropped here and not restored.
-const compensateCommentsBeforeSanitize = (body: HTMLElement, settings: DomParserSettings): SavedComment[] => {
-  const collected: CollectedComment[] = [];
-  collectComments(body, collected);
-  const saved: SavedComment[] = [];
+// sensitive characters are stripped, are dropped and not restored. Comments inside raw-text/
+// RCDATA elements are always dropped: in XHTML they become literal RCDATA content on HTML
+// serialisation. CDATA sections are dropped when inside raw-text/RCDATA elements, contain
+// re-parse sensitive characters, or contain "<" or ">" (which would break out of HTML's
+// bogus-comment parse of "<![CDATA[...").
+const prepareBeforeSanitize = (body: HTMLElement, settings: DomParserSettings): SavedNode[] => {
+  const collected: CollectedNode[] = [];
+  collectSpecialNodes(body, collected);
+  const ownerDoc = getOwnerDocument(body);
+  const saved: SavedNode[] = [];
 
-  for (const { comment, root } of collected) {
-    padConditionalComment(comment, settings);
-    const data = comment.data;
-    const placeholderFor = (): void => {
-      const placeholder = window.document.createTextNode('');
-      comment.replaceWith(placeholder);
-      saved.push({ placeholder, comment, root });
-    };
+  const park = (node: Comment | CDATASection, root: Node): void => {
+    const placeholder = documentCreateTextNode.call(ownerDoc, '') as Text;
+    node.replaceWith(placeholder);
+    saved.push({ placeholder, node, root });
+  };
 
-    if (isCompensableComment(comment, root, data)) {
-      placeholderFor();
-    } else if (commentTripwireMatches(data) || commentTripwireMatches(stripReparseSensitive(data))) {
-      comment.remove();
+  for (const { node, root } of collected) {
+    if (NodeType.isComment(node)) {
+      padConditionalComment(node, settings);
+      const data = node.data;
+      if (hasRawOrRcdataAncestor(node, root)) {
+        node.remove();
+      } else if (isCompensableComment(node, root, data)) {
+        park(node, root);
+      } else if (commentTripwireMatches(data) || commentTripwireMatches(stripReparseSensitive(data))) {
+        node.remove();
+      } else {
+        // Ordinary comment: park it as a placeholder so it cannot contribute "<!--" to a
+        // parent's innerHTML during the walk.
+        park(node, root);
+      }
     } else {
-      // Ordinary comment: park it as a placeholder so it cannot contribute "<!--" to a
-      // parent's innerHTML during the walk.
-      placeholderFor();
+      const cdata = node as CDATASection;
+      const data = cdata.data;
+      const stripped = stripReparseSensitive(data);
+      const unsafe = hasRawOrRcdataAncestor(cdata, root)
+        || /[<>]/.test(data)
+        || /[<>]/.test(stripped)
+        || data.indexOf(']]>') !== -1
+        || reparseSensitiveChar.test(data);
+      if (unsafe) {
+        cdata.remove();
+      } else {
+        park(cdata, root);
+      }
     }
   }
 
   return saved;
 };
 
-const restoreSavedComments = (saved: SavedComment[]): void => {
-  for (const { placeholder, comment, root } of saved) {
+const restoreSavedNodes = (saved: SavedNode[]): void => {
+  for (const { placeholder, node, root } of saved) {
     if (containsNode(root, placeholder)) {
-      placeholder.replaceWith(comment);
+      placeholder.replaceWith(node);
     }
   }
 };
@@ -265,44 +301,51 @@ const restoreSavedComments = (saved: SavedComment[]): void => {
 // DOMPurify removes an element with no element children when its textContent looks like
 // markup. Compensate for the legitimate cases: allowlisted <script>/<style> code is saved,
 // emptied for the duration of the tripwire check and restored afterwards; <iframe> fallback
-// text is dropped while keeping the element shell. For other elements the markup-like text
-// can only come from a CDATA section - CDATA is inert raw data, so it is saved, emptied and
-// restored (never inside raw-text/RCDATA elements, where a CDATA payload could close the
-// element on re-serialisation, and never when it contains "]]>").
-const compensateRawTextElement = (element: Element, tagName: string): void => {
+// text is dropped while keeping the element shell. Probes run on both the raw text and the
+// text with re-parse sensitive characters stripped, because downstream trimming could reveal
+// markup (or a closing tag) the raw probe misses. CDATA sections are handled by
+// prepareBeforeSanitize and are not present here anymore.
+const compensateRawTextElement = (element: Element, tagName: string, mimeType: MimeType): void => {
   const textContent = getTextContent(element);
-  if (element.hasChildNodes() && !Type.isNonNullable(element.firstElementChild)
-      && probeMatches(elementMarkupProbe, textContent)) {
-    if (Obj.has(codeElements, tagName) && !new RegExp(`</${tagName}`, 'i').test(textContent)) {
-      // Keep the allowlisted code, unless it could prematurely close the
-      // element again on re-serialisation (e.g. '</script>' inside a script
-      // node built programmatically)
-      savedNodeContent.set(element, textContent);
-      Remove.empty(SugarElement.fromDom(element));
-    } else if (Obj.has(fallbackElements, tagName) && !reparseBoundaryProbe.test(textContent)) {
-      // Drop the markup-like fallback text, keep the shell - unless the text
-      // contains comment-boundary/document-closing sequences, in which case
-      // the element is left for the tripwire to remove entirely
-      Remove.empty(SugarElement.fromDom(element));
-    } else if (!Obj.has(rawOrRcdataElements, tagName) && probeMatches(elementMarkupProbe, element.innerHTML)) {
-      // The markup probe on innerHTML can only be satisfied by CDATA children in this
-      // situation - neutralise them for the tripwire check and restore their data
-      // afterwards (unless re-parse sensitive). Raw-text/RCDATA elements are excluded:
-      // their CDATA children could close the element on re-serialisation.
-      for (const child of Array.from(element.childNodes)) {
-        const childValue = child.nodeValue ?? '';
-        if (NodeType.isCData(child) && probeMatches(elementMarkupProbe, childValue)
-            && !reparseSensitiveChar.test(childValue) && !/\]\]>/.test(childValue)) {
-          savedNodeContent.set(child, childValue);
-          child.nodeValue = '';
-        }
+  const strippedText = stripReparseSensitive(textContent);
+  const rawMarkup = probeMatches(elementMarkupProbe, textContent);
+  const strippedMarkup = probeMatches(elementMarkupProbe, strippedText);
+  const originalTag = getTagName(element);
+  const lowercaseTag = originalTag === originalTag.toLowerCase();
+
+  if (element.hasChildNodes() && !Type.isNonNullable(element.firstElementChild) && (rawMarkup || strippedMarkup)) {
+    if (Obj.has(codeElements, tagName)) {
+      const closesRaw = new RegExp(`</${tagName}`, 'i').test(textContent);
+      const closesStripped = new RegExp(`</${tagName}`, 'i').test(strippedText);
+      if (!closesRaw && !closesStripped) {
+        // Keep the allowlisted code, unless it could prematurely close the element again on
+        // re-serialisation (e.g. '</script>' inside a script node built programmatically).
+        savedNodeContent.set(element, textContent);
+        Remove.empty(SugarElement.fromDom(element));
+      } else if (!rawMarkup || !lowercaseTag) {
+        // Obfuscated closing sequence or non-lowercase tag (DOMPurify's tripwire uses
+        // lowercase tag names and unstripped text, so it would not see this): drop the code.
+        Remove.empty(SugarElement.fromDom(element));
+      }
+      // else: raw markup plus a closing tag; DOMPurify's tripwire removes the element.
+    } else if (Obj.has(fallbackElements, tagName)) {
+      // In text/html, entity-escaped fallback text (innerHTML probe false) is left for
+      // DOMPurify (which removes the malformed element); in xhtml the innerHTML probe is
+      // unreliable across engines, so only the text probe is used. Markup that only appears
+      // after stripping re-parse sensitive characters is invisible to DOMPurify's own probe,
+      // so always drop it.
+      const innerHtmlMatches = mimeType === 'application/xhtml+xml' || probeMatches(elementMarkupProbe, element.innerHTML);
+      const obfuscatedOnly = strippedMarkup && !rawMarkup;
+      const canCompensate = innerHtmlMatches || obfuscatedOnly;
+      if (canCompensate && (!(rawMarkup && reparseBoundaryProbe.test(textContent)) || !lowercaseTag)) {
+        Remove.empty(SugarElement.fromDom(element));
       }
     }
   }
 };
 
 let uid = 0;
-const processNode = (node: Node, settings: DomParserSettings, schema: Schema, scope: Namespace.NamespaceType, evt?: UponSanitizeElementHookEvent): void => {
+const processNode = (node: Node, settings: DomParserSettings, schema: Schema, scope: Namespace.NamespaceType, mimeType: MimeType, evt?: UponSanitizeElementHookEvent): void => {
   const validate = settings.validate;
 
   if (node.nodeType === NodeTypes.COMMENT) {
@@ -311,11 +354,14 @@ const processNode = (node: Node, settings: DomParserSettings, schema: Schema, sc
     padConditionalComment(node as Comment, settings);
   }
 
-  const lcTagName = evt?.tagName ?? node.nodeName.toLowerCase();
+  // DOMPurify does not lowercase tag names in XHTML mode, so keep the exact key for the
+  // allowedTags map while validating against the schema/our lowercase maps.
+  const tagName = evt?.tagName ?? node.nodeName;
+  const lcTagName = tagName.toLowerCase();
 
   if (scope !== 'html' && schema.isValid(scope)) {
     if (Type.isNonNullable(evt)) {
-      evt.allowedTags[lcTagName] = true;
+      evt.allowedTags[tagName] = true;
     }
     return;
   }
@@ -325,11 +371,6 @@ const processNode = (node: Node, settings: DomParserSettings, schema: Schema, sc
     return;
   }
   if (lcTagName === 'body') {
-    // The root can carry CDATA children (xhtml), which would otherwise trip the element
-    // probe on the root itself.
-    if (Type.isNonNullable(evt)) {
-      compensateRawTextElement(node as Element, lcTagName);
-    }
     return;
   }
 
@@ -346,7 +387,7 @@ const processNode = (node: Node, settings: DomParserSettings, schema: Schema, sc
       if (bogus === 'all') {
         Remove.empty(element);
       }
-      evt.allowedTags[lcTagName] = false;
+      evt.allowedTags[tagName] = false;
     } else if (bogus === 'all') {
       Remove.remove(element);
     } else {
@@ -362,7 +403,7 @@ const processNode = (node: Node, settings: DomParserSettings, schema: Schema, sc
       if (Obj.has(schema.getSpecialElements(), lcTagName)) {
         Remove.empty(element);
       }
-      evt.allowedTags[lcTagName] = false;
+      evt.allowedTags[tagName] = false;
       return;
     }
     // If a special element is invalid, then remove the entire element instead of unwrapping
@@ -374,7 +415,7 @@ const processNode = (node: Node, settings: DomParserSettings, schema: Schema, sc
     return;
   } else {
     if (Type.isNonNullable(evt)) {
-      evt.allowedTags[lcTagName] = true;
+      evt.allowedTags[tagName] = true;
     }
   }
 
@@ -393,7 +434,7 @@ const processNode = (node: Node, settings: DomParserSettings, schema: Schema, sc
     // If none of the required attributes were found then remove
     if (rule.attributesRequired && !Arr.exists(rule.attributesRequired, (attr) => Attribute.has(element, attr))) {
       if (Type.isNonNullable(evt)) {
-        evt.allowedTags[lcTagName] = false;
+        evt.allowedTags[tagName] = false;
       } else {
         Remove.unwrap(element);
       }
@@ -403,7 +444,7 @@ const processNode = (node: Node, settings: DomParserSettings, schema: Schema, sc
     // If there are no attributes then remove
     if (rule.removeEmptyAttrs && Attribute.hasNone(element)) {
       if (Type.isNonNullable(evt)) {
-        evt.allowedTags[lcTagName] = false;
+        evt.allowedTags[tagName] = false;
       } else {
         Remove.unwrap(element);
       }
@@ -419,12 +460,12 @@ const processNode = (node: Node, settings: DomParserSettings, schema: Schema, sc
   // Tripwire compensation for raw-text/cdata content that survived the schema
   // validation above (only in the DOMPurify-backed sanitize path)
   if (Type.isNonNullable(evt)) {
-    compensateRawTextElement(node as Element, lcTagName);
+    compensateRawTextElement(node as Element, lcTagName, mimeType);
   }
 };
 
 const processAttr = (ele: Element, settings: DomParserSettings, schema: Schema, scope: Namespace.NamespaceType, evt: UponSanitizeAttributeHookEvent) => {
-  const tagName = ele.tagName.toLowerCase();
+  const tagName = getTagName(ele).toLowerCase();
   const { attrName, attrValue } = evt;
 
   evt.keepAttr = shouldKeepAttribute(settings, schema, scope, tagName, attrName, attrValue);
@@ -447,27 +488,32 @@ const processAttr = (ele: Element, settings: DomParserSettings, schema: Schema, 
 };
 
 const shouldKeepAttribute = (settings: DomParserSettings, schema: Schema, scope: Namespace.NamespaceType, tagName: string, attrName: string, attrValue: string): boolean => {
+  // XHTML mode keeps the source case for tag and attribute names, so validate lowercase names.
+  const lcTagName = tagName.toLowerCase();
+  const lcAttrName = attrName.toLowerCase();
   // All attributes within non-HTML namespaces are considered valid,
   // but inline event handlers (onclick, onload, onbegin, etc.) are
   // never legitimate content attributes in any scope.
-  if (scope !== 'html' && !Namespace.isNonHtmlElementRootName(tagName)) {
-    if (isEventHandlerAttr(attrName)) {
+  if (scope !== 'html' && !Namespace.isNonHtmlElementRootName(lcTagName)) {
+    if (isEventHandlerAttr(lcAttrName)) {
       return false;
     }
     return true;
   }
 
-  return !(attrName in filteredUrlAttrs && URI.isInvalidUri(settings, attrValue, tagName)) &&
-    (!settings.validate || schema.isValid(tagName, attrName) || Strings.startsWith(attrName, 'data-') || Strings.startsWith(attrName, 'aria-'));
+  return !(lcAttrName in filteredUrlAttrs && URI.isInvalidUri(settings, attrValue, lcTagName)) &&
+    (!settings.validate || schema.isValid(lcTagName, lcAttrName) || Strings.startsWith(lcAttrName, 'data-') || Strings.startsWith(lcAttrName, 'aria-'));
 };
 
 const isEventHandlerAttr = (name: string): boolean => /^on[a-z]/i.test(name);
 
-const isRequiredAttributeOfInternalElement = (ele: Element, attrName: string): boolean =>
-  ele.hasAttribute(internalElementAttr) && (attrName === 'id' || attrName === 'class' || attrName === 'style');
+const isRequiredAttributeOfInternalElement = (ele: Element, attrName: string): boolean => {
+  const lcAttrName = attrName.toLowerCase();
+  return ele.hasAttribute(internalElementAttr) && (lcAttrName === 'id' || lcAttrName === 'class' || lcAttrName === 'style');
+};
 
 const isBooleanAttribute = (attrName: string, schema: Schema): boolean =>
-  attrName in schema.getBoolAttrs();
+  attrName.toLowerCase() in schema.getBoolAttrs();
 
 const filterAttributes = (ele: Element, settings: DomParserSettings, schema: Schema, scope: Namespace.NamespaceType): void => {
   const { attributes } = ele;
@@ -475,7 +521,7 @@ const filterAttributes = (ele: Element, settings: DomParserSettings, schema: Sch
     const attr = attributes[i];
     const attrName = attr.name;
     const attrValue = attr.value;
-    if (!shouldKeepAttribute(settings, schema, scope, ele.tagName.toLowerCase(), attrName, attrValue) && !isRequiredAttributeOfInternalElement(ele, attrName)) {
+    if (!shouldKeepAttribute(settings, schema, scope, getTagName(ele).toLowerCase(), attrName, attrValue) && !isRequiredAttributeOfInternalElement(ele, attrName)) {
       ele.removeAttribute(attrName);
     } else if (isBooleanAttribute(attrName, schema)) {
       ele.setAttribute(attrName, attrName);
@@ -483,12 +529,12 @@ const filterAttributes = (ele: Element, settings: DomParserSettings, schema: Sch
   }
 };
 
-const setupPurify = (settings: DomParserSettings, schema: Schema, namespaceTracker: Namespace.NamespaceTracker): DOMPurify => {
+const setupPurify = (settings: DomParserSettings, schema: Schema, namespaceTracker: Namespace.NamespaceTracker, currentMimeType: { value: MimeType }): DOMPurify => {
   const purify = createDompurify();
 
   // We use this to add new tags to the allow-list as we parse, if we notice that a tag has been banned but it's still in the schema
   purify.addHook('uponSanitizeElement', (ele, evt) => {
-    processNode(ele, settings, schema, namespaceTracker.track(ele), evt);
+    processNode(ele, settings, schema, namespaceTracker.track(ele), currentMimeType.value, evt);
   });
 
   // Let's do the same thing for attributes
@@ -510,10 +556,12 @@ const getPurifyConfig = (settings: DomParserSettings, mimeType: DOMParserSupport
   const basePurifyConfig: Config = {
     IN_PLACE: true,
     ALLOW_UNKNOWN_PROTOCOLS: true,
-    // Deliberately ban all tags and attributes by default, and then un-ban them on demand in hooks
-    // #comment and #cdata-section are always allowed as they aren't controlled via the schema
+    // Deliberately ban all tags and attributes by default, and then un-ban them on demand in hooks.
+    // #comment is always allowed as it isn't controlled via the schema. CDATA sections are parked
+    // as text placeholders by prepareBeforeSanitize and must not be allowed through here: in HTML
+    // a CDATA section parses as a bogus comment that ends at the first ">".
     // body is also allowed due to the DOMPurify checking the root node before sanitizing
-    ALLOWED_TAGS: [ '#comment', '#cdata-section', 'body' ],
+    ALLOWED_TAGS: [ '#comment', 'body' ],
     ALLOWED_ATTR: [],
     // DOMPurify replaces (does not merge) its default FORBID_CONTENTS list when an
     // array is supplied. Its default list includes tags like thead, colgroup, svg
@@ -581,14 +629,16 @@ const sanitizeNamespaceElement = (ele: Element) => {
 
 const getSanitizer = (settings: DomParserSettings, schema: Schema): Sanitizer => {
   const namespaceTracker = Namespace.createNamespaceTracker();
+  const currentMimeType: { value: MimeType } = { value: 'text/html' };
 
   if (settings.sanitize) {
-    const purify = setupPurify(settings, schema, namespaceTracker);
+    const purify = setupPurify(settings, schema, namespaceTracker, currentMimeType);
     const sanitizeHtmlElement = (body: HTMLElement, mimeType: MimeType) => {
+      currentMimeType.value = mimeType;
       try {
-        const savedComments = compensateCommentsBeforeSanitize(body, settings);
+        const savedNodes = prepareBeforeSanitize(body, settings);
         purify.sanitize(body, getPurifyConfig(settings, mimeType));
-        restoreSavedComments(savedComments);
+        restoreSavedNodes(savedNodes);
       } catch (e) {
         // Fail closed: never restore comments on failure, and empty the body so no
         // unsanitised content remains. Element.prototype.replaceChildren is called directly
@@ -620,7 +670,7 @@ const getSanitizer = (settings: DomParserSettings, schema: Schema): Sanitizer =>
         while ((node = nodeIterator.nextNode())) {
           const currentScope = namespaceTracker.track(node);
 
-          processNode(node, settings, schema, currentScope);
+          processNode(node, settings, schema, currentScope, 'text/html');
           if (NodeType.isElement(node)) {
             filterAttributes(node, settings, schema, currentScope);
           }
