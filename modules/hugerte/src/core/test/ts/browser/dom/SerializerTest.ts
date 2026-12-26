@@ -651,6 +651,25 @@ describe('browser.hugerte.core.dom.SerializerTest', () => {
     assert.equal(ser.serialize(getTestElement()).replace(/\r/g, ''), '123<![CDATA[<te\n\nst>]]>abc');
   });
 
+  it('preserve_cdata: does not convert comments that would close the CDATA section early', () => {
+    const ser = DomSerializer({ fix_list_elements: true, preserve_cdata: true });
+    ser.setRules('span');
+
+    setTestHtml('<!--[CDATA[]]><img src=x onerror=alert(1)>]]-->');
+    const out = ser.serialize(getTestElement());
+    const t = document.createElement('template');
+    t.innerHTML = out;
+    assert.isNull(t.content.querySelector('[onerror]'));
+    assert.lengthOf(t.content.querySelectorAll('img'), 0);
+
+    setTestHtml('<!--[CDATA[]]&gt;&lt;img src=x onerror=alert(1)&gt;]]-->');
+    const out2 = ser.serialize(getTestElement());
+    const t2 = document.createElement('template');
+    t2.innerHTML = out2;
+    assert.isNull(t2.content.querySelector('[onerror]'));
+    assert.lengthOf(t2.content.querySelectorAll('img'), 0);
+  });
+
   it('BR at end of blocks', () => {
     const ser = DomSerializer({ fix_list_elements: true });
 

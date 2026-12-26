@@ -67,6 +67,37 @@ const probeMatches = (probe: RegExp, value: string): boolean => {
 // The /u flag makes the surrogate range match only *unpaired* surrogates, so valid astral
 // characters (e.g. emoji) in markup comments are not treated as re-parse sensitive.
 const reparseSensitiveChar = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF\uFFF0-\uFFFB\uD800-\uDFFF]/u;
+const reparseSensitiveCharsAll = new RegExp(reparseSensitiveChar.source, 'gu');
+
+// Read DOM properties through their prototype getters: form controls named e.g. "tagName",
+// "parentElement" or "contains" can shadow them, and the comment pre-walk runs before
+// DOMPurify's own clobbering defence removes such forms.
+const lookupGetter = (proto: object, name: string): ((this: unknown) => unknown) | undefined =>
+  Object.getOwnPropertyDescriptor(proto, name)?.get;
+
+const parentElementGetter = lookupGetter(window.Node.prototype, 'parentElement');
+const tagNameGetter = lookupGetter(window.Element.prototype, 'tagName');
+const shadowRootGetter = lookupGetter(window.Element.prototype, 'shadowRoot');
+const templateContentGetter = Type.isFunction(window.HTMLTemplateElement)
+  ? lookupGetter(window.HTMLTemplateElement.prototype, 'content')
+  : undefined;
+const nodeContains = window.Node.prototype.contains;
+
+const getParentElement = (node: Node): Element | null =>
+  Type.isFunction(parentElementGetter) ? parentElementGetter.call(node) as Element | null : node.parentElement;
+
+const getTagName = (element: Element): string =>
+  Type.isFunction(tagNameGetter) ? String(tagNameGetter.call(element)) : element.tagName;
+
+const getShadowRoot = (element: Element): ShadowRoot | null =>
+  Type.isFunction(shadowRootGetter) ? shadowRootGetter.call(element) as ShadowRoot | null : element.shadowRoot;
+
+const getTemplateContent = (element: Element): DocumentFragment | null =>
+  Type.isFunction(templateContentGetter) && getTagName(element).toLowerCase() === 'template'
+    ? templateContentGetter.call(element) as DocumentFragment | null
+    : null;
+
+const containsNode = (root: Node, node: Node): boolean => nodeContains.call(root, node);
 
 // Elements whose content serialises as raw text (never entity-escaped), so a
 // "<" in their text also appears in their innerHTML and trips the element
@@ -114,35 +145,74 @@ const padConditionalComment = (comment: Comment, settings: DomParserSettings): v
 };
 
 const hasRawOrRcdataAncestor = (node: Node, root: Node): boolean => {
-  let parent: Element | null = node.parentElement;
-  while (Type.isNonNullable(parent)) {
-    if (Obj.has(rawOrRcdataElements, parent.tagName.toLowerCase())) {
+  const seen = new Set<Element>();
+  let parent: Element | null = getParentElement(node);
+  while (Type.isNonNullable(parent) && !seen.has(parent)) {
+    seen.add(parent);
+    if (Obj.has(rawOrRcdataElements, getTagName(parent).toLowerCase())) {
       return true;
     }
     if (parent === root) {
       break;
     }
-    parent = parent.parentElement;
+    parent = getParentElement(parent);
   }
   return false;
 };
+
+const commentTripwireMatches = (data: string): boolean =>
+  probeMatches(commentMarkupProbe, data) || commentResidualProbe.test(data);
+
+// Characters downstream code strips (e.g. Zwsp.trim on setContent) can turn an ordinary-looking
+// comment into one with markup or comment-closing sequences: '<!--\uFEFF><\uFEFFimg ...>-->'
+// becomes '<!--><img ...>-->' on re-parse. Classify against both the raw and the stripped data.
+const stripReparseSensitive = (value: string): string => value.replace(reparseSensitiveCharsAll, '');
 
 // Comments that DOMPurify's comment tripwire would strip but which are legitimate content:
 // markup-bearing comments (e.g. '<!-- <div>keep</div> -->' or conditional comments) with no
 // residual comment-closing data, no re-parse sensitive characters, and not inside a raw-text
 // or RCDATA element.
-const isCompensableComment = (comment: Comment, body: HTMLElement): boolean => {
-  const data = comment.data;
-  return probeMatches(commentMarkupProbe, data)
+const isCompensableComment = (comment: Comment, root: Node, data: string): boolean =>
+  probeMatches(commentMarkupProbe, data)
     && !commentResidualProbe.test(data)
     && !reparseSensitiveChar.test(data)
-    && !hasRawOrRcdataAncestor(comment, body);
-};
+    && !hasRawOrRcdataAncestor(comment, root);
 
 interface SavedComment {
   readonly placeholder: Text;
   readonly comment: Comment;
+  readonly root: Node;
 }
+
+interface CollectedComment {
+  readonly comment: Comment;
+  readonly root: Node;
+}
+
+// TreeWalker does not enter <template> content or open shadow roots, both of which DOMPurify
+// sanitises, so collect those subtrees explicitly.
+const collectComments = (root: Node, out: CollectedComment[]): void => {
+  // eslint-disable-next-line no-bitwise
+  const walker = window.document.createTreeWalker(root, window.NodeFilter.SHOW_ELEMENT | window.NodeFilter.SHOW_COMMENT);
+  let current: Node | null = walker.nextNode();
+  while (Type.isNonNullable(current)) {
+    const nodeType = current.nodeType;
+    if (nodeType === NodeTypes.COMMENT) {
+      out.push({ comment: current as Comment, root });
+    } else if (nodeType === NodeTypes.ELEMENT) {
+      const element = current as Element;
+      const templateContent = getTemplateContent(element);
+      if (Type.isNonNullable(templateContent)) {
+        collectComments(templateContent, out);
+      }
+      const shadowRoot = getShadowRoot(element);
+      if (Type.isNonNullable(shadowRoot)) {
+        collectComments(shadowRoot, out);
+      }
+    }
+    current = walker.nextNode();
+  }
+};
 
 // DOMPurify 3.5.2's IN_PLACE pre-pass removes comments matching the markup probe before any
 // hook runs (up to 3.5.1 that pre-pass called Element.prototype.remove on the Comment, which
@@ -154,45 +224,39 @@ interface SavedComment {
 //   element whose text contains markup-like sequences trip the element probe (removing the
 //   whole parent, or the root body);
 // Comments that DOMPurify would remove (markup probe without being compensable, or widened
-// COMMENT_UNSAFE residual data) are dropped here and not restored.
+// COMMENT_UNSAFE residual data), and comments that would become unsafe after re-parse
+// sensitive characters are stripped, are dropped here and not restored.
 const compensateCommentsBeforeSanitize = (body: HTMLElement, settings: DomParserSettings): SavedComment[] => {
+  const collected: CollectedComment[] = [];
+  collectComments(body, collected);
   const saved: SavedComment[] = [];
-  const walker = document.createTreeWalker(body, NodeFilter.SHOW_COMMENT);
-  const comments: Comment[] = [];
-  let current: Node | null = walker.nextNode();
-  while (Type.isNonNullable(current)) {
-    comments.push(current as Comment);
-    current = walker.nextNode();
-  }
 
-  for (const comment of comments) {
+  for (const { comment, root } of collected) {
     padConditionalComment(comment, settings);
     const data = comment.data;
-    if (probeMatches(commentMarkupProbe, data)) {
-      if (isCompensableComment(comment, body)) {
-        const placeholder = document.createTextNode('');
-        comment.replaceWith(placeholder);
-        saved.push({ placeholder, comment });
-      } else {
-        comment.remove();
-      }
-    } else if (commentResidualProbe.test(data)) {
+    const placeholderFor = (): void => {
+      const placeholder = window.document.createTextNode('');
+      comment.replaceWith(placeholder);
+      saved.push({ placeholder, comment, root });
+    };
+
+    if (isCompensableComment(comment, root, data)) {
+      placeholderFor();
+    } else if (commentTripwireMatches(data) || commentTripwireMatches(stripReparseSensitive(data))) {
       comment.remove();
     } else {
       // Ordinary comment: park it as a placeholder so it cannot contribute "<!--" to a
       // parent's innerHTML during the walk.
-      const placeholder = document.createTextNode('');
-      comment.replaceWith(placeholder);
-      saved.push({ placeholder, comment });
+      placeholderFor();
     }
   }
 
   return saved;
 };
 
-const restoreSavedComments = (body: HTMLElement, saved: SavedComment[]): void => {
-  for (const { placeholder, comment } of saved) {
-    if (body.contains(placeholder)) {
+const restoreSavedComments = (saved: SavedComment[]): void => {
+  for (const { placeholder, comment, root } of saved) {
+    if (containsNode(root, placeholder)) {
       placeholder.replaceWith(comment);
     }
   }
@@ -521,10 +585,10 @@ const getSanitizer = (settings: DomParserSettings, schema: Schema): Sanitizer =>
   if (settings.sanitize) {
     const purify = setupPurify(settings, schema, namespaceTracker);
     const sanitizeHtmlElement = (body: HTMLElement, mimeType: MimeType) => {
-      const savedComments = compensateCommentsBeforeSanitize(body, settings);
       try {
+        const savedComments = compensateCommentsBeforeSanitize(body, settings);
         purify.sanitize(body, getPurifyConfig(settings, mimeType));
-        restoreSavedComments(body, savedComments);
+        restoreSavedComments(savedComments);
       } catch (e) {
         // Fail closed: never restore comments on failure, and empty the body so no
         // unsanitised content remains. Element.prototype.replaceChildren is called directly

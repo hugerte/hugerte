@@ -1644,6 +1644,18 @@ describe('browser.hugerte.core.html.DomParserTest', () => {
     it('keeps a p with markup-looking text and a comment', () => {
       assert.equal(parseXhtml('<p>Use &lt;div&gt; tags <!-- note --></p>'), '<p>Use &lt;div&gt; tags <!-- note --></p>');
     });
+
+    it('drops a comment whose markup only appears after re-parse sensitive characters are stripped', () => {
+      assert.equal(parseXhtml('<!--\uFEFF><\uFEFFimg src=x onerror=alert(1)>-->'), '');
+    });
+
+    it('does not throw on a form whose controls shadow DOM properties', () => {
+      const parser = DomParser();
+      assert.doesNotThrow(() => {
+        parser.parse('<form><input name="tagName"><!-- <div>x</div> --></form>');
+        parser.parse('<form><input name="parentElement"><!-- <div>x</div> --></form>');
+      });
+    });
   });
 
   context('TINY-9600: sanitize: false with unsafe input', () => {
