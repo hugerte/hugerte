@@ -146,9 +146,17 @@ const register = (htmlParser: DomParser, settings: DomSerializerSettings, dom: D
 
       const value = node.value;
       if (settings.preserve_cdata && value?.indexOf('[CDATA[') === 0) {
-        node.name = '#cdata';
-        node.type = 4;
-        node.value = dom.decode(value.replace(/^\[CDATA\[|\]\]$/g, ''));
+        const raw = value.replace(/^\[CDATA\[|\]\]$/g, '');
+        const decoded = dom.decode(raw);
+        // A CDATA section cannot contain "]]>": an early terminator would end the CDATA section
+        // and leave the rest as live markup on re-parse. Keep the node as a comment when the
+        // raw or decoded payload would break out (entities can introduce "]]>" only after
+        // decoding).
+        if (raw.indexOf(']]>') === -1 && decoded.indexOf(']]>') === -1) {
+          node.name = '#cdata';
+          node.type = 4;
+          node.value = decoded;
+        }
       } else if (value?.indexOf('mce:protected ') === 0) {
         const decoded = unescape(value).substr(14);
         const protectPatterns = settings.protect;

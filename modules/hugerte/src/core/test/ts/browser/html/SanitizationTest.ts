@@ -242,6 +242,37 @@ describe('browser.hugerte.core.html.SanitizationTest', () => {
       });
       assert.equal(body.innerHTML, '<textarea></textarea>');
     });
+
+    it('keeps a markup comment inside a template content fragment', () => {
+      const schema = Schema({ valid_elements: 'template,p,b' });
+      const sanitizer = getSanitizer({ sanitize: true }, schema);
+      const body = document.createElement('body');
+      body.innerHTML = '<template><!-- <b>keep</b> --></template>';
+      const template = body.querySelector('template') as HTMLTemplateElement;
+      assert.equal(template.innerHTML, '<!-- <b>keep</b> -->');
+      sanitizer.sanitizeHtmlElement(body, 'text/html');
+      assert.equal(template.innerHTML, '<!-- <b>keep</b> -->');
+    });
+
+    it('keeps a markup comment inside an open shadow root', () => {
+      const shadows: ShadowRoot[] = [];
+      sanitizeBody((body) => {
+        const host = document.createElement('div');
+        body.appendChild(host);
+        const shadow = host.attachShadow({ mode: 'open' });
+        shadows.push(shadow);
+        shadow.appendChild(document.createComment(' <b>keep</b> '));
+      });
+      assert.equal(shadows[0].innerHTML, '<!-- <b>keep</b> -->');
+    });
+
+    it('does not throw or loop when a form control shadows DOM properties', () => {
+      const body = sanitizeBody((body) => {
+        body.innerHTML = '<form><input name="tagName"><!-- <div>x</div> --></form>' +
+          '<form><input name="parentElement"><!-- <div>y</div> --></form>';
+      });
+      assert.isString(body.innerHTML);
+    });
   });
 
   context('Trusted Types', () => {
