@@ -188,15 +188,18 @@ const backspaceDeleteFromListToListCaret = (editor: Editor, isForward: boolean):
 
       return true;
     } else if (willMergeParentIntoChild && !isForward && otherLi !== li) {
+      const parent = rng.commonAncestorContainer.parentElement;
+      // A fake caret after a non-editable item can sit directly in the list.
+      // Consume the key before bookmarking or moving any of its children.
+      if (!parent || parent.contains(otherLi)) {
+        return true;
+      }
+
       editor.undoManager.transact(() => {
-        if (rng.commonAncestorContainer.parentElement) {
-          const bookmark = Bookmark.createBookmark(rng);
-          const oldParentElRef = rng.commonAncestorContainer.parentElement;
-          moveChildren(dom, rng.commonAncestorContainer.parentElement, otherLi);
-          oldParentElRef.remove();
-          const resolvedBookmark = Bookmark.resolveBookmark(bookmark);
-          editor.selection.setRng(resolvedBookmark);
-        }
+        const bookmark = Bookmark.createBookmark(rng);
+        moveChildren(dom, parent, otherLi);
+        parent.remove();
+        editor.selection.setRng(Bookmark.resolveBookmark(bookmark));
       });
 
       return true;
@@ -259,6 +262,25 @@ const backspaceDeleteIntoListCaret = (editor: Editor, isForward: boolean): boole
 };
 
 const backspaceDeleteCaret = (editor: Editor, isForward: boolean): boolean => {
+  const selection = editor.selection;
+  const { startContainer, startOffset } = selection.getRng();
+  if (NodeType.isOlUlNode(startContainer) && NodeType.isListItemNode(startContainer.parentNode)) {
+    // At a list boundary getStart() can point at the next item or, at the end
+    // of a nested list, make us merge the outer item into its own descendant.
+    const atStart = startOffset === 0;
+    const item = startContainer.childNodes[atStart ? 0 : startOffset - 1];
+    if (!NodeType.isListItemNode(item) || !editor.dom.isEditable(item)) {
+      return false;
+    }
+
+    selection.select(item, true);
+    selection.collapse(atStart);
+    // Keep the caret on the item if it has no editable endpoint.
+    if (selection.getRng().startContainer === startContainer || !selection.isEditable()) {
+      selection.setCursorLocation(item, atStart ? 0 : item.childNodes.length);
+    }
+  }
+
   return backspaceDeleteFromListToListCaret(editor, isForward) || backspaceDeleteIntoListCaret(editor, isForward);
 };
 

@@ -1001,6 +1001,62 @@ describe('browser.hugerte.plugins.lists.BackspaceDeleteTest', () => {
     );
   });
 
+  it('GH-368: Backspace after the last nested list item leaves character deletion to the browser', () => {
+    const editor = hook.editor();
+    const content = '<ul><li>a<ul><li>b</li><li>x</li></ul></li><li>d</li></ul>';
+    editor.setContent(content);
+    editor.focus();
+    TinySelections.setCursor(editor, [ 0, 0, 1 ], 2);
+
+    editor.plugins.lists.backspaceDelete(false);
+
+    TinyAssertions.assertContent(editor, content);
+    TinyAssertions.assertCursor(editor, [ 0, 0, 1, 1, 0 ], 1);
+  });
+
+  it('GH-368: Backspace between nested ordered list items targets the previous item', () => {
+    const editor = hook.editor();
+    const content = '<ul><li>a<ol><li><strong>b</strong></li><li>x</li></ol></li><li>d</li></ul>';
+    editor.setContent(content);
+    editor.focus();
+    TinySelections.setCursor(editor, [ 0, 0, 1 ], 1);
+
+    editor.plugins.lists.backspaceDelete(false);
+
+    TinyAssertions.assertContent(editor, content);
+    TinyAssertions.assertCursor(editor, [ 0, 0, 1, 0, 0, 0 ], 1);
+  });
+
+  it('GH-368: Delete at the start of a nested list targets the first item', () => {
+    const editor = hook.editor();
+    const content = '<ol><li>a<ul><li>b</li><li>x</li></ul></li><li>d</li></ol>';
+    editor.setContent(content);
+    editor.focus();
+    TinySelections.setCursor(editor, [ 0, 0, 1 ], 0);
+
+    editor.plugins.lists.backspaceDelete(true);
+
+    TinyAssertions.assertContent(editor, content);
+    TinyAssertions.assertCursor(editor, [ 0, 0, 1, 0, 0 ], 0);
+  });
+
+  it('GH-368: Backspace after a non-editable item must not move its parent list into it', () => {
+    const editor = hook.editor();
+    editor.setContent('<ul><li>a<ul><li>b</li><li>x</li></ul></li><li>d</li></ul>');
+    editor.focus();
+    const nested = editor.dom.select('ul ul')[0];
+    const item = nested.lastElementChild as HTMLElement;
+    editor.dom.setAttrib(item, 'contenteditable', 'false');
+    TinySelections.setCursor(editor, [ 0, 0, 1 ], 2);
+
+    editor.plugins.lists.backspaceDelete(false);
+
+    assert.strictEqual(editor.dom.select('ul ul')[0], nested);
+    assert.strictEqual(item.parentNode, nested);
+    assert.equal(nested.firstElementChild?.textContent, 'b');
+    assert.equal(item.textContent, 'x');
+  });
+
   it('GH-96: Backspace deleting multiple links from a list should not leave empty anchors', () => {
     const editor = hook.editor();
     editor.setContent(
