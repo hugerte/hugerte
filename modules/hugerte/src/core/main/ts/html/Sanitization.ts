@@ -1,5 +1,5 @@
 import { Arr, Fun, Obj, Strings, Type } from '@ephox/katamari';
-import { Attribute, NodeTypes, Remove, Replication, SugarElement } from '@ephox/sugar';
+import { NodeTypes, SugarElement } from '@ephox/sugar';
 import createDompurify, { Config, DOMPurify, UponSanitizeAttributeHookEvent, UponSanitizeElementHookEvent } from 'dompurify';
 
 import { DomParserSettings } from '../api/html/DomParser';
@@ -42,7 +42,7 @@ const commentMarkupProbe = /<[/\w]/g;
 // trailing "<!-". Such data ends the comment early or reopens it on re-parse, so it must never
 // be compensated. DOMPurify 3.5.2 also made its IN_PLACE pre-pass actually remove comments
 // matching the markup probe before any hook runs, so comment compensation happens before
-// purify.sanitize() rather than in the hook (see compensateCommentsBeforeSanitize).
+// purify.sanitize() rather than in the hook (see prepareBeforeSanitize).
 const commentResidualProbe = /^-?>|--!?>|<!-$/;
 // Comments inside raw-text/RCDATA elements cannot be compensated: their serialised form is
 // read back as raw text, so a compensated comment whose data contains e.g. "</textarea>"
@@ -81,7 +81,19 @@ const shadowRootGetter = lookupGetter(window.Element.prototype, 'shadowRoot');
 const templateContentGetter = Type.isFunction(window.HTMLTemplateElement)
   ? lookupGetter(window.HTMLTemplateElement.prototype, 'content')
   : undefined;
+const namespaceURIElementGetter = lookupGetter(window.Element.prototype, 'namespaceURI');
+const nodeTypeGetter = lookupGetter(window.Node.prototype, 'nodeType');
+const nodeNameGetter = lookupGetter(window.Node.prototype, 'nodeName');
+const attributesGetter = lookupGetter(window.Element.prototype, 'attributes');
+const childNodesGetter = lookupGetter(window.Node.prototype, 'childNodes');
+const parentNodeGetter = lookupGetter(window.Node.prototype, 'parentNode');
+const nextSiblingGetter = lookupGetter(window.Node.prototype, 'nextSibling');
 const nodeContains = window.Node.prototype.contains;
+const nodeInsertBefore = window.Node.prototype.insertBefore;
+const nodeAppendChild = window.Node.prototype.appendChild;
+const nodeRemoveChild = window.Node.prototype.removeChild;
+const documentCreateElement = window.Document.prototype.createElement;
+const clobberProbeForm = documentCreateElement.call(window.document, 'form');
 
 const getParentElement = (node: Node): Element | null =>
   Type.isFunction(parentElementGetter) ? parentElementGetter.call(node) as Element | null : node.parentElement;
@@ -92,19 +104,127 @@ const getTagName = (element: Element): string =>
 const getShadowRoot = (element: Element): ShadowRoot | null =>
   Type.isFunction(shadowRootGetter) ? shadowRootGetter.call(element) as ShadowRoot | null : element.shadowRoot;
 
-const getTemplateContent = (element: Element): DocumentFragment | null =>
-  Type.isFunction(templateContentGetter) && getTagName(element).toLowerCase() === 'template'
-    ? templateContentGetter.call(element) as DocumentFragment | null
-    : null;
+const getTemplateContent = (element: Element): DocumentFragment | null => {
+  if (!Type.isFunction(templateContentGetter) || getTagName(element).toLowerCase() !== 'template') {
+    return null;
+  }
+  try {
+    return templateContentGetter.call(element) as DocumentFragment | null;
+  } catch {
+    return null;
+  }
+};
+
+const htmlNamespace = 'http://www.w3.org/1999/xhtml';
+
+const readNodeType = (node: Node): number => {
+  if (Type.isFunction(nodeTypeGetter)) {
+    try {
+      return nodeTypeGetter.call(node) as number;
+    } catch {
+      return node.nodeType;
+    }
+  }
+  return node.nodeType;
+};
+
+const readNodeName = (node: Node): string => {
+  if (Type.isFunction(nodeNameGetter)) {
+    try {
+      return nodeNameGetter.call(node) as string;
+    } catch {
+      return node.nodeName;
+    }
+  }
+  return node.nodeName;
+};
+
+const getNamespaceURI = (element: Element): string | null =>
+  Type.isFunction(namespaceURIElementGetter) ? namespaceURIElementGetter.call(element) as string | null : element.namespaceURI;
+
+const getAttributes = (element: Element): NamedNodeMap =>
+  Type.isFunction(attributesGetter) ? attributesGetter.call(element) as NamedNodeMap : element.attributes;
+
+const getChildNodes = (node: Node): NodeListOf<ChildNode> =>
+  Type.isFunction(childNodesGetter) ? childNodesGetter.call(node) as NodeListOf<ChildNode> : node.childNodes;
+
+const getParentNode = (node: Node): Node | null =>
+  Type.isFunction(parentNodeGetter) ? parentNodeGetter.call(node) as Node | null : node.parentNode;
+
+const getNextSibling = (node: Node): Node | null =>
+  Type.isFunction(nextSiblingGetter) ? nextSiblingGetter.call(node) as Node | null : node.nextSibling;
 
 const containsNode = (root: Node, node: Node): boolean => nodeContains.call(root, node);
+
+const emptyElement = (element: Element): void => {
+  const children = getChildNodes(element);
+  while (children.length > 0) {
+    nodeRemoveChild.call(element, children[0]);
+  }
+};
+
+const removeElement = (element: Element): void => {
+  const parent = getParentNode(element);
+  if (Type.isNonNullable(parent)) {
+    nodeRemoveChild.call(parent, element);
+  }
+};
+
+const unwrapElement = (element: Element): void => {
+  const parent = getParentNode(element);
+  if (Type.isNullable(parent)) {
+    return;
+  }
+  const reference = getNextSibling(element);
+  const children = Array.from(getChildNodes(element));
+  for (const child of children) {
+    if (Type.isNonNullable(reference)) {
+      nodeInsertBefore.call(parent, child, reference);
+    } else {
+      nodeAppendChild.call(parent, child);
+    }
+  }
+  nodeRemoveChild.call(parent, element);
+};
+
+const mutateElement = (original: Element, tag: string): void => {
+  const doc = getOwnerDocument(original);
+  const nu = documentCreateElement.call(doc, tag);
+  const attrs = getAttributes(original);
+  for (let i = 0; i < attrs.length; i++) {
+    const attr = attrs[i];
+    if (Type.isString(attr.namespaceURI)) {
+      elementSetAttributeNS.call(nu, attr.namespaceURI, attr.name, attr.value);
+    } else {
+      elementSetAttribute.call(nu, attr.name, attr.value);
+    }
+  }
+  const parent = getParentNode(original);
+  if (Type.isNonNullable(parent)) {
+    nodeInsertBefore.call(parent, nu, getNextSibling(original));
+    const children = getChildNodes(original);
+    while (children.length > 0) {
+      nodeAppendChild.call(nu, children[0]);
+    }
+    nodeRemoveChild.call(parent, original);
+  }
+};
+
+const isClobberingNamedValue = (value: string): boolean =>
+  value in window.document || value in clobberProbeForm;
+const documentCreateElementNS = window.Document.prototype.createElementNS;
+const documentCreateNodeIterator = window.Document.prototype.createNodeIterator;
+const elementRemoveAttributeNode = window.Element.prototype.removeAttributeNode;
 
 // Case-insensitive attribute lookup for HTML elements in XHTML mode: schema attribute names are
 // lowercase while DOMPurify/XHTML keep the source case (e.g. SRC). SVG/MathML attributes are
 // case-sensitive and keep exact matching.
 const elementGetAttributeNames = window.Element.prototype.getAttributeNames;
 const elementHasAttribute = window.Element.prototype.hasAttribute;
+const elementGetAttribute = window.Element.prototype.getAttribute;
 const elementSetAttribute = window.Element.prototype.setAttribute;
+const elementSetAttributeNS = window.Element.prototype.setAttributeNS;
+const elementRemoveAttribute = window.Element.prototype.removeAttribute;
 
 const findSchemaAttributeName = (element: Element, name: string, caseInsensitive: boolean): string | undefined => {
   if (caseInsensitive) {
@@ -158,6 +278,85 @@ const restoreSavedNodeContent = (node: Node): void => {
 // Pad conditional comments with a leading space when they aren't allowed, so their data
 // cannot be read as a conditional comment on re-parse. The padded value is what must be
 // saved and restored (padding is idempotent: a leading space stops the /^\[if/ test).
+const securityAttributeNames = Tools.makeMap('id,name,for,patchsrc');
+
+// XHTML preserves attribute case, but HugeRTE outputs HTML and its schema/filters are
+// case-insensitive (and DOMPurify's clobbering/`for`/patch guards use lowercase names).
+// Normalize all attributes on HTML namespaces and security-sensitive names everywhere;
+// other SVG/MathML attributes stay case-sensitive.
+const normalizeAttributeNames = (element: Element): void => {
+  const isHtmlNamespace = getNamespaceURI(element) === htmlNamespace;
+  const attrs = getAttributes(element);
+  const entries: Array<{ attr: Attr; lcName: string }> = [];
+  for (let i = 0; i < attrs.length; i++) {
+    const attr = attrs[i];
+    entries.push({ attr, lcName: attr.name.toLowerCase() });
+  }
+  const existingLc = new Set(entries.filter(({ attr, lcName }) => attr.name === lcName).map(({ lcName }) => lcName));
+  for (const { attr, lcName } of entries) {
+    if (attr.name === lcName || (!isHtmlNamespace && !Obj.has(securityAttributeNames, lcName))) {
+      continue;
+    }
+    const value = attr.value;
+    elementRemoveAttributeNode.call(element, attr);
+    if (!existingLc.has(lcName)) {
+      elementSetAttribute.call(element, lcName, value);
+      existingLc.add(lcName);
+    }
+  }
+};
+
+const normalizeHtmlTagName = (element: Element): Element => {
+  const tagName = getTagName(element);
+  const lcTagName = tagName.toLowerCase();
+  if (tagName === lcTagName || getNamespaceURI(element) !== htmlNamespace) {
+    return element;
+  }
+  const doc = getOwnerDocument(element);
+  const clone = documentCreateElementNS.call(doc, htmlNamespace, lcTagName) as Element;
+  const attrs = getAttributes(element);
+  for (let i = 0; i < attrs.length; i++) {
+    const attr = attrs[i];
+    if (Type.isString(attr.namespaceURI)) {
+      elementSetAttributeNS.call(clone, attr.namespaceURI, attr.name, attr.value);
+    } else {
+      elementSetAttribute.call(clone, attr.name, attr.value);
+    }
+  }
+  const children = getChildNodes(element);
+  while (children.length > 0) {
+    nodeAppendChild.call(clone, children[0]);
+  }
+  const parent = getParentNode(element);
+  if (Type.isNonNullable(parent)) {
+    nodeInsertBefore.call(parent, clone, element);
+    nodeRemoveChild.call(parent, element);
+  }
+  return clone;
+};
+
+const normalizeTree = (root: Node, mimeType: MimeType): void => {
+  const children = Array.from(getChildNodes(root));
+  for (const child of children) {
+    if (NodeType.isElement(child)) {
+      const element = mimeType === 'application/xhtml+xml' ? normalizeHtmlTagName(child) : child;
+      normalizeAttributeNames(element);
+      const templateContent = getTemplateContent(element);
+      if (Type.isNonNullable(templateContent)) {
+        normalizeTree(templateContent, mimeType);
+      }
+      const shadowRoot = getShadowRoot(element);
+      if (Type.isNonNullable(shadowRoot)) {
+        normalizeTree(shadowRoot, mimeType);
+      }
+      normalizeTree(element, mimeType);
+    }
+  }
+};
+
+const getOwnerDocument = (node: Node): Document =>
+  Type.isFunction(ownerDocumentGetter) ? ownerDocumentGetter.call(node) as Document : (node.ownerDocument ?? window.document);
+
 const padConditionalComment = (comment: Comment, settings: DomParserSettings): void => {
   const commentValue = comment.nodeValue ?? '';
   if (!settings.allow_conditional_comments && /^\[if/i.test(commentValue)) {
@@ -208,9 +407,6 @@ const ownerDocumentGetter = lookupGetter(window.Node.prototype, 'ownerDocument')
 const SHOW_ELEMENT = 1;
 const SHOW_CDATA_SECTION = 8;
 const SHOW_COMMENT = 128;
-
-const getOwnerDocument = (node: Node): Document =>
-  Type.isFunction(ownerDocumentGetter) ? ownerDocumentGetter.call(node) as Document : (node.ownerDocument ?? window.document);
 
 interface SavedNode {
   readonly placeholder: Text;
@@ -264,7 +460,8 @@ const collectSpecialNodes = (root: Node, out: CollectedNode[]): void => {
 // serialisation. CDATA sections are dropped when inside raw-text/RCDATA elements, contain
 // re-parse sensitive characters, or contain "<" or ">" (which would break out of HTML's
 // bogus-comment parse of "<![CDATA[...").
-const prepareBeforeSanitize = (body: HTMLElement, settings: DomParserSettings): SavedNode[] => {
+const prepareBeforeSanitize = (body: HTMLElement, settings: DomParserSettings, mimeType: MimeType): SavedNode[] => {
+  normalizeTree(body, mimeType);
   const collected: CollectedNode[] = [];
   collectSpecialNodes(body, collected);
   const ownerDoc = getOwnerDocument(body);
@@ -345,11 +542,11 @@ const compensateRawTextElement = (element: Element, tagName: string, mimeType: M
         // Keep the allowlisted code, unless it could prematurely close the element again on
         // re-serialisation (e.g. '</script>' inside a script node built programmatically).
         savedNodeContent.set(element, textContent);
-        Remove.empty(SugarElement.fromDom(element));
+        emptyElement(element);
       } else if (!rawMarkup || !tripwireSeesTag) {
         // Obfuscated closing sequence or non-lowercase tag (DOMPurify's tripwire uses
         // lowercase tag names and unstripped text, so it would not see this): drop the code.
-        Remove.empty(SugarElement.fromDom(element));
+        emptyElement(element);
       }
       // else: raw markup plus a closing tag; DOMPurify's tripwire removes the element.
     } else if (Obj.has(fallbackElements, tagName)) {
@@ -362,7 +559,7 @@ const compensateRawTextElement = (element: Element, tagName: string, mimeType: M
       const obfuscatedOnly = strippedMarkup && !rawMarkup;
       const canCompensate = innerHtmlMatches || obfuscatedOnly;
       if (canCompensate && (!(rawMarkup && reparseBoundaryProbe.test(textContent)) || !tripwireSeesTag)) {
-        Remove.empty(SugarElement.fromDom(element));
+        emptyElement(element);
       }
     }
   }
@@ -372,7 +569,7 @@ let uid = 0;
 const processNode = (node: Node, settings: DomParserSettings, schema: Schema, scope: Namespace.NamespaceType, mimeType: MimeType, evt?: UponSanitizeElementHookEvent): void => {
   const validate = settings.validate;
 
-  if (node.nodeType === NodeTypes.COMMENT) {
+  if (readNodeType(node) === NodeTypes.COMMENT) {
     // In the DOMPurify path comments are padded and compensated before the sanitize walk;
     // this remains for the sanitize: false path.
     padConditionalComment(node as Comment, settings);
@@ -380,7 +577,7 @@ const processNode = (node: Node, settings: DomParserSettings, schema: Schema, sc
 
   // DOMPurify does not lowercase tag names in XHTML mode, so keep the exact key for the
   // allowedTags map while validating against the schema/our lowercase maps.
-  const tagName = evt?.tagName ?? node.nodeName;
+  const tagName = evt?.tagName ?? readNodeName(node);
   const lcTagName = tagName.toLowerCase();
 
   if (scope !== 'html' && schema.isValid(scope)) {
@@ -391,7 +588,7 @@ const processNode = (node: Node, settings: DomParserSettings, schema: Schema, sc
   }
 
   // Just leave non-elements such as text and comments up to dompurify
-  if (node.nodeType !== NodeTypes.ELEMENT) {
+  if (readNodeType(node) !== NodeTypes.ELEMENT) {
     return;
   }
   if (lcTagName === 'body') {
@@ -402,20 +599,20 @@ const processNode = (node: Node, settings: DomParserSettings, schema: Schema, sc
   const element = SugarElement.fromDom(node) as SugarElement<Element>;
 
   // Determine if we're dealing with an internal attribute
-  const isInternalElement = Attribute.has(element, internalElementAttr);
+  const isInternalElement = elementHasAttribute.call(element.dom, internalElementAttr);
 
   // Cleanup bogus elements
-  const bogus = Attribute.get(element, 'data-mce-bogus');
+  const bogus = elementGetAttribute.call(element.dom, 'data-mce-bogus') ?? undefined;
   if (!isInternalElement && Type.isString(bogus)) {
     if (Type.isNonNullable(evt)) {
       if (bogus === 'all') {
-        Remove.empty(element);
+        emptyElement(element.dom);
       }
       evt.allowedTags[tagName] = false;
     } else if (bogus === 'all') {
-      Remove.remove(element);
+      removeElement(element.dom);
     } else {
-      Remove.unwrap(element);
+      unwrapElement(element.dom);
     }
     return;
   }
@@ -425,16 +622,16 @@ const processNode = (node: Node, settings: DomParserSettings, schema: Schema, sc
   if (validate && !rule) {
     if (Type.isNonNullable(evt)) {
       if (Obj.has(schema.getSpecialElements(), lcTagName)) {
-        Remove.empty(element);
+        emptyElement(element.dom);
       }
       evt.allowedTags[tagName] = false;
       return;
     }
     // If a special element is invalid, then remove the entire element instead of unwrapping
     if (Obj.has(schema.getSpecialElements(), lcTagName)) {
-      Remove.remove(element);
+      removeElement(element.dom);
     } else {
-      Remove.unwrap(element);
+      unwrapElement(element.dom);
     }
     return;
   } else {
@@ -466,24 +663,24 @@ const processNode = (node: Node, settings: DomParserSettings, schema: Schema, sc
       if (Type.isNonNullable(evt)) {
         evt.allowedTags[tagName] = false;
       } else {
-        Remove.unwrap(element);
+        unwrapElement(element.dom);
       }
       return;
     }
 
     // If there are no attributes then remove
-    if (rule.removeEmptyAttrs && Attribute.hasNone(element)) {
+    if (rule.removeEmptyAttrs && (elementGetAttributeNames.call(element.dom) as string[]).length === 0) {
       if (Type.isNonNullable(evt)) {
         evt.allowedTags[tagName] = false;
       } else {
-        Remove.unwrap(element);
+        unwrapElement(element.dom);
       }
       return;
     }
 
     // Change the node name if the schema says to
     if (rule.outputName && rule.outputName !== lcTagName) {
-      Replication.mutate(element, rule.outputName as keyof HTMLElementTagNameMap);
+      mutateElement(element.dom, rule.outputName);
     }
   }
 
@@ -513,7 +710,10 @@ const processAttr = (ele: Element, settings: DomParserSettings, schema: Schema, 
     }
     // For internal elements always keep the attribute if the attribute name is id, class or style
   } else if (isRequiredAttributeOfInternalElement(ele, attrName)) {
-    evt.forceKeepAttr = true;
+    const lcAttrName = attrName.toLowerCase();
+    if (!((lcAttrName === 'id' || lcAttrName === 'name') && isClobberingNamedValue(attrValue))) {
+      evt.forceKeepAttr = true;
+    }
   }
 };
 
@@ -539,22 +739,23 @@ const isEventHandlerAttr = (name: string): boolean => /^on[a-z]/i.test(name);
 
 const isRequiredAttributeOfInternalElement = (ele: Element, attrName: string): boolean => {
   const lcAttrName = attrName.toLowerCase();
-  return ele.hasAttribute(internalElementAttr) && (lcAttrName === 'id' || lcAttrName === 'class' || lcAttrName === 'style');
+  return elementHasAttribute.call(ele, internalElementAttr) && (lcAttrName === 'id' || lcAttrName === 'class' || lcAttrName === 'style');
 };
 
 const isBooleanAttribute = (attrName: string, schema: Schema): boolean =>
   attrName.toLowerCase() in schema.getBoolAttrs();
 
 const filterAttributes = (ele: Element, settings: DomParserSettings, schema: Schema, scope: Namespace.NamespaceType): void => {
-  const { attributes } = ele;
+  const attributes = getAttributes(ele);
+  const tagName = getTagName(ele).toLowerCase();
   for (let i = attributes.length - 1; i >= 0; i--) {
     const attr = attributes[i];
     const attrName = attr.name;
     const attrValue = attr.value;
-    if (!shouldKeepAttribute(settings, schema, scope, getTagName(ele).toLowerCase(), attrName, attrValue) && !isRequiredAttributeOfInternalElement(ele, attrName)) {
-      ele.removeAttribute(attrName);
+    if (!shouldKeepAttribute(settings, schema, scope, tagName, attrName, attrValue) && !isRequiredAttributeOfInternalElement(ele, attrName)) {
+      elementRemoveAttribute.call(ele, attrName);
     } else if (isBooleanAttribute(attrName, schema)) {
-      ele.setAttribute(attrName, attrName);
+      elementSetAttribute.call(ele, attrName, attrName);
     }
   }
 };
@@ -582,7 +783,29 @@ const setupPurify = (settings: DomParserSettings, schema: Schema, namespaceTrack
   return purify;
 };
 
-const getPurifyConfig = (settings: DomParserSettings, mimeType: DOMParserSupportedType): Config => {
+const getPurifyConfig = (settings: DomParserSettings, mimeType: DOMParserSupportedType, schema: Schema): Config => {
+  const forbidContents = [
+    'iframe',
+    'noembed',
+    'noframes',
+    'noscript',
+    'plaintext',
+    'script',
+    'selectedcontent',
+    'style',
+    'textarea',
+    'title',
+    'xmp'
+  ];
+  // Hoisting HTML-namespace children out of a disallowed SVG/MathML wrapper would leave them
+  // validated in the foreign scope (where non-event attributes are accepted). Keep their
+  // contents forbidden unless the schema actually allows the namespace root.
+  if (!schema.isValid('svg')) {
+    forbidContents.push('svg');
+  }
+  if (!schema.isValid('math')) {
+    forbidContents.push('math');
+  }
   const basePurifyConfig: Config = {
     IN_PLACE: true,
     ALLOW_UNKNOWN_PROTOCOLS: true,
@@ -601,25 +824,13 @@ const getPurifyConfig = (settings: DomParserSettings, mimeType: DOMParserSupport
     // before banning) and selectedcontent (DOMPurify forbids its contents to avoid a
     // mirroring loop). Every other disallowed element is unwrapped by DOMPurify and
     // its children are sanitised individually by the hooks.
-    FORBID_CONTENTS: [
-      'iframe',
-      'noembed',
-      'noframes',
-      'noscript',
-      'plaintext',
-      'script',
-      'selectedcontent',
-      'style',
-      'textarea',
-      'title',
-      'xmp'
-    ],
+    FORBID_CONTENTS: forbidContents,
     // We sanitize in place and never read the returned TrustedHTML, so don't let every
     // DOMPurify instance try to register its own "dompurify" Trusted Types policy
     TRUSTED_TYPES_POLICY: null,
     // Keep the SAFE_FOR_XML mXSS tripwires explicitly active: they strip ZWNBSP-based
     // comment mXSS (see issue #203). The legitimate content they would otherwise remove is
-    // compensated for in compensateCommentsBeforeSanitize/compensateRawTextElement above.
+    // compensated for in prepareBeforeSanitize/compensateRawTextElement above.
     SAFE_FOR_XML: true
   };
   const config = { ...basePurifyConfig };
@@ -652,7 +863,11 @@ const sanitizeNamespaceElement = (ele: Element) => {
     TRUSTED_TYPES_POLICY: null
   };
 
-  createDompurify().sanitize(ele, config);
+  try {
+    createDompurify().sanitize(ele, config);
+  } catch {
+    emptyElement(ele);
+  }
 
   return ele.innerHTML;
 };
@@ -666,8 +881,8 @@ const getSanitizer = (settings: DomParserSettings, schema: Schema): Sanitizer =>
     const sanitizeHtmlElement = (body: HTMLElement, mimeType: MimeType) => {
       currentMimeType.value = mimeType;
       try {
-        const savedNodes = prepareBeforeSanitize(body, settings);
-        purify.sanitize(body, getPurifyConfig(settings, mimeType));
+        const savedNodes = prepareBeforeSanitize(body, settings, mimeType);
+        purify.sanitize(body, getPurifyConfig(settings, mimeType, schema));
         restoreSavedNodes(savedNodes);
       } catch (e) {
         // Fail closed: never restore comments on failure, and empty the body so no
@@ -695,7 +910,7 @@ const getSanitizer = (settings: DomParserSettings, schema: Schema): Sanitizer =>
     const sanitizeHtmlElement = (body: HTMLElement, _mimeType: MimeType) => {
       try {
         // eslint-disable-next-line no-bitwise
-        const nodeIterator = document.createNodeIterator(body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT | NodeFilter.SHOW_TEXT);
+        const nodeIterator = documentCreateNodeIterator.call(getOwnerDocument(body), body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT | NodeFilter.SHOW_TEXT);
         let node;
         while ((node = nodeIterator.nextNode())) {
           const currentScope = namespaceTracker.track(node);

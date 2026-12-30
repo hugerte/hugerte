@@ -1,7 +1,6 @@
 import { Arr, Fun, Obj, Type } from '@ephox/katamari';
 
 import * as TransparentElements from '../../content/TransparentElements';
-import * as NodeType from '../../dom/NodeType';
 import * as FilterNode from '../../html/FilterNode';
 import * as FilterRegistry from '../../html/FilterRegistry';
 import * as InvalidNodes from '../../html/InvalidNodes';
@@ -86,35 +85,49 @@ interface DomParser {
 
 type WalkerCallback = (node: AstNode) => void;
 
+const nodeNameGetter = Object.getOwnPropertyDescriptor(window.Node.prototype, 'nodeName')?.get;
+const nodeTypeGetter = Object.getOwnPropertyDescriptor(window.Node.prototype, 'nodeType')?.get;
+const childNodesGetter = Object.getOwnPropertyDescriptor(window.Node.prototype, 'childNodes')?.get;
+const attributesGetter = Object.getOwnPropertyDescriptor(window.Element.prototype, 'attributes')?.get;
+
+const getNodeName = (node: Node): string =>
+  nodeNameGetter ? nodeNameGetter.call(node) as string : node.nodeName;
+const getNodeType = (node: Node): number =>
+  nodeTypeGetter ? nodeTypeGetter.call(node) as number : node.nodeType;
+const getChildNodes = (node: Node): NodeListOf<ChildNode> =>
+  childNodesGetter ? childNodesGetter.call(node) as NodeListOf<ChildNode> : node.childNodes;
+const getAttributes = (element: Element): NamedNodeMap =>
+  attributesGetter ? attributesGetter.call(element) as NamedNodeMap : element.attributes;
+
 const transferChildren = (parent: AstNode, nativeParent: Node, specialElements: SchemaRegExpMap, nsSanitizer: (el: Element) => void) => {
   const parentName = parent.name;
   // Exclude the special elements where the content is RCDATA as their content needs to be parsed instead of being left as plain text
   // See: https://html.spec.whatwg.org/multipage/parsing.html#parsing-html-fragments
   const isSpecial = parentName in specialElements && parentName !== 'title' && parentName !== 'textarea' && parentName !== 'noscript';
 
-  const childNodes = nativeParent.childNodes;
+  const childNodes = Array.from(getChildNodes(nativeParent));
   for (let ni = 0, nl = childNodes.length; ni < nl; ni++) {
     const nativeChild = childNodes[ni];
-    const child = new AstNode(nativeChild.nodeName.toLowerCase(), nativeChild.nodeType);
+    const nativeType = getNodeType(nativeChild);
+    const child = new AstNode(getNodeName(nativeChild).toLowerCase(), nativeType);
 
-    if (NodeType.isElement(nativeChild)) {
-      const attributes = nativeChild.attributes;
+    if (nativeType === 1) {
+      if (Namespace.isNonHtmlElementRootName(child.name)) {
+        nsSanitizer(nativeChild as Element);
+        child.value = (nativeChild as Element).innerHTML;
+      }
+      const attributes = getAttributes(nativeChild as Element);
       for (let ai = 0, al = attributes.length; ai < al; ai++) {
         const attr = attributes[ai];
         child.attr(attr.name, attr.value);
       }
-
-      if (Namespace.isNonHtmlElementRootName(child.name)) {
-        nsSanitizer(nativeChild);
-        child.value = nativeChild.innerHTML;
-      }
-    } else if (NodeType.isText(nativeChild)) {
-      child.value = nativeChild.data;
+    } else if (nativeType === 3) {
+      child.value = (nativeChild as Text).data;
       if (isSpecial) {
         child.raw = true;
       }
-    } else if (NodeType.isComment(nativeChild) || NodeType.isCData(nativeChild) || NodeType.isPi(nativeChild)) {
-      child.value = nativeChild.data;
+    } else if (nativeType === 8 || nativeType === 4 || nativeType === 7) {
+      child.value = (nativeChild as CharacterData).data;
     }
 
     if (!Namespace.isNonHtmlElementRootName(child.name)) {
@@ -288,13 +301,23 @@ const DomParser = (settings: DomParserSettings = {}, schema = Schema()): DomPars
     const mimeType = format === 'xhtml' ? 'application/xhtml+xml' : 'text/html';
     // Determine the root element to wrap the HTML in when parsing. If we're dealing with a
     // special element then we need to wrap it so the internal content is handled appropriately.
-    const isSpecialRoot = Obj.has(schema.getSpecialElements(), rootName.toLowerCase());
-    const content = isSpecialRoot ? `<${rootName}>${html}</${rootName}>` : html;
+    const lcRootName = rootName.toLowerCase();
+    const isSpecialRoot = Obj.has(schema.getSpecialElements(), lcRootName);
+    const content = isSpecialRoot ? `<${lcRootName}>${html}</${lcRootName}>` : html;
     // If parsing XHTML then the content must contain the xmlns declaration, see https://www.w3.org/TR/xhtml1/normative.html#strict
     const wrappedHtml = format === 'xhtml' ? `<html xmlns="http://www.w3.org/1999/xhtml"><head></head><body>${content}</body></html>` : `<body>${content}</body>`;
-    const body = parser.parseFromString(wrappedHtml, mimeType).body;
+    const parsedDoc = parser.parseFromString(wrappedHtml, mimeType);
+    const body = parsedDoc.body ?? parsedDoc.createElementNS('http://www.w3.org/1999/xhtml', 'body');
+    const rootElement = isSpecialRoot ? body.firstElementChild : null;
     sanitizer.sanitizeHtmlElement(body, mimeType);
-    return isSpecialRoot ? body.firstChild as Element : body;
+    if (isSpecialRoot) {
+      if (Type.isNonNullable(rootElement) && rootElement.parentNode === body) {
+        return rootElement;
+      }
+      body.innerHTML = '';
+      return body;
+    }
+    return body;
   };
 
   /**
@@ -448,7 +471,8 @@ const DomParser = (settings: DomParserSettings = {}, schema = Schema()): DomPars
     TransparentElements.updateChildren(schema, element);
 
     // Create the AST representation
-    const rootNode = new AstNode(rootName, 11);
+    const isSpecialRoot = Obj.has(schema.getSpecialElements(), rootName.toLowerCase());
+    const rootNode = new AstNode(isSpecialRoot ? rootName.toLowerCase() : rootName, 11);
     transferChildren(rootNode, element, schema.getSpecialElements(), sanitizer.sanitizeNamespaceElement);
 
     // This next line is needed to fix a memory leak in chrome and firefox.

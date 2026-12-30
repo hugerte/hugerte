@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+- With `sanitize: true` and `format: 'xhtml'`, CDATA sections containing `<` or `>` and comments inside raw-text/RCDATA elements are dropped to keep HTML re-parse output safe.
+
+### Fixed
+- **Security**: Upgraded DOMPurify from 3.4.17 to 3.5.2. This fixes CVE-2026-140391 (fixed in 3.4.18) and CVE-2026-144292 (fixed in 3.5.0), and brings in the 3.5.x `IN_PLACE` fail-closed and clobbering hardening. HugeRTE does not enable `SAFE_FOR_TEMPLATES`; the CVEs affect that option.
+- **Security**: Reworked the sanitizer's mXSS tripwire compensation for DOMPurify 3.5.2, including comment/CDATA pre-walk handling, `preserve_cdata` breakout protection, and XHTML raw-text handling.
+- Text inside disallowed table elements such as `<thead>` is no longer dropped when tables are not allowed by `valid_elements`. #GH-367
+- Sanitization and parsing no longer throw when form controls shadow common DOM properties such as `tagName`, `parentElement`, `replaceChildren`, `contains`, `hasAttribute`, `getAttribute`, `nodeName`, `nodeType`, `childNodes`, or `attributes`.
+- Sanitization no longer throws `Illegal invocation` on non-HTML `<template>` elements.
+- HTML-namespace tag and attribute names are normalized before sanitization (case-insensitively in both HTML and XHTML modes), and security-sensitive attributes (`id`, `name`, `for`, `patchsrc`) are normalized on SVG/MathML too.
+- Resizing objects via the top/left resize handles no longer sets `NaN` styles when shrinking.
+
 ## 1.0.15 - 2026-10-24
 
 ### Changed

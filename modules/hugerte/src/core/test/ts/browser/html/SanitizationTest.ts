@@ -112,12 +112,18 @@ describe('browser.hugerte.core.html.SanitizationTest', () => {
       mimeType: 'text/html'
     }, { validate: true }));
 
-    it('#367: sanitizes hoisted content of disallowed svg and math', () => testHtmlSanitizer({
+    it('#367: drops contents of disallowed svg and math', () => testHtmlSanitizer({
       input: '<svg onload="alert(1)"><script>alert(1)</script><circle onload="alert(1)"></circle>svg text</svg>' +
         '<math onload="alert(2)"><script>alert(2)</script><mi onload="alert(2)"></mi>math text</math><p>safe</p>',
-      expected: 'svg textmath text<p>safe</p>',
+      expected: '<p>safe</p>',
       mimeType: 'text/html'
     }, { validate: true }, Schema({ valid_elements: 'p,strong/b,em/i,br' })));
+
+    it('does not hoist HTML children with disallowed attributes out of disallowed svg/math', () => testHtmlSanitizer({
+      input: '<svg><foreignObject><a href="x" style="position:fixed" target="_blank" download="x">y</a></foreignObject></svg>',
+      expected: '',
+      mimeType: 'text/html'
+    }, { validate: true }, Schema({ valid_elements: 'a[href],p' })));
 
     it('#367: disallowed raw-text elements still drop their contents', () => testHtmlSanitizer({
       input: '<script>alert(1)</script><style>body { color: red; }</style><p>safe</p>',
@@ -281,11 +287,12 @@ describe('browser.hugerte.core.html.SanitizationTest', () => {
     });
 
     it('does not throw or loop when a form control shadows DOM properties', () => {
-      const body = sanitizeBody((body) => {
-        body.innerHTML = '<form><input name="tagName"><!-- <div>x</div> --></form>' +
-          '<form><input name="parentElement"><!-- <div>y</div> --></form>';
-      });
-      assert.isString(body.innerHTML);
+      for (const name of [ 'tagName', 'parentElement', 'replaceChildren', 'contains', 'hasAttribute', 'getAttribute' ]) {
+        const body = sanitizeBody((body) => {
+          body.innerHTML = `<form><input name="${name}"><!-- <div>x</div> --></form>`;
+        });
+        assert.isString(body.innerHTML, name);
+      }
     });
   });
 
