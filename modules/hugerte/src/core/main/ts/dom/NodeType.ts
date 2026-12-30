@@ -3,9 +3,32 @@ import { SugarElement, SugarNode } from '@ephox/sugar';
 
 type NullableNode = Node | null | undefined;
 
+const nodeTypeGetter = Object.getOwnPropertyDescriptor(window.Node.prototype, 'nodeType')?.get;
+const nodeNameGetter = Object.getOwnPropertyDescriptor(window.Node.prototype, 'nodeName')?.get;
+const getNodeType = (node: Node): number => {
+  if (nodeTypeGetter) {
+    try {
+      return nodeTypeGetter.call(node) as number;
+    } catch {
+      return node.nodeType;
+    }
+  }
+  return node.nodeType;
+};
+const getNodeName = (node: Node): string => {
+  if (nodeNameGetter) {
+    try {
+      return nodeNameGetter.call(node) as string;
+    } catch {
+      return node.nodeName;
+    }
+  }
+  return node.nodeName;
+};
+
 const isNodeType = <T extends Node>(type: number) => {
   return (node: NullableNode): node is T => {
-    return !!node && node.nodeType === type;
+    return !!node && getNodeType(node) === type;
   };
 };
 
@@ -21,15 +44,15 @@ const matchNodeName = <T extends Node>(name: string): (node: NullableNode) => no
   const lowerCasedName = name.toLowerCase();
 
   return (node: NullableNode): node is T =>
-    Type.isNonNullable(node) && node.nodeName.toLowerCase() === lowerCasedName;
+    Type.isNonNullable(node) && getNodeName(node).toLowerCase() === lowerCasedName;
 };
 
 const matchNodeNames = <T extends Node>(names: string[]): (node: NullableNode) => node is T => {
   const lowerCasedNames = names.map((s) => s.toLowerCase());
 
   return (node: NullableNode): node is T => {
-    if (node && node.nodeName) {
-      const nodeName = node.nodeName.toLowerCase();
+    if (node && getNodeName(node)) {
+      const nodeName = getNodeName(node).toLowerCase();
       return Arr.contains(lowerCasedNames, nodeName);
     }
 

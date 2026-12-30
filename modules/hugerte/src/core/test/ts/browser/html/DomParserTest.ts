@@ -1728,10 +1728,78 @@ describe('browser.hugerte.core.html.DomParserTest', () => {
 
     it('does not throw on a form whose controls shadow DOM properties', () => {
       const parser = DomParser();
-      assert.doesNotThrow(() => {
-        parser.parse('<form><input name="tagName"><!-- <div>x</div> --></form>');
-        parser.parse('<form><input name="parentElement"><!-- <div>x</div> --></form>');
-      });
+      for (const name of [ 'tagName', 'parentElement', 'replaceChildren', 'contains', 'hasAttribute', 'getAttribute' ]) {
+        assert.doesNotThrow(() => {
+          parser.parse(`<form><input name="${name}"><!-- <div>x</div> --></form>`);
+        }, name);
+      }
+    });
+
+    it('does not throw on non-HTML template elements', () => {
+      const parser = DomParser();
+      assert.doesNotThrow(() => parser.parse('<svg><template></template></svg>'));
+      assert.doesNotThrow(() => parser.parse('<TEMPLATE>x</TEMPLATE>', { format: 'xhtml' }));
+    });
+
+    it('does not crash on svg markup-like text with a comment', () => {
+      assert.doesNotThrow(() => DomParser().parse('<svg>&lt;div&gt;<!-- note --></svg>'));
+    });
+
+    it('does not crash on malformed xhtml', () => {
+      assert.doesNotThrow(() => DomParser().parse('<p>x', { format: 'xhtml' }));
+      assert.doesNotThrow(() => DomParser().parse('<p>x', { format: 'xhtml' }));
+    });
+
+    it('does not throw on aliased form clobbering in sanitize mode', () => {
+      const customSchema = Schema({ valid_elements: 'form/div,input' });
+      const parser = DomParser({ validate: true }, customSchema);
+      assert.doesNotThrow(() => parser.parse('<form><input name="parentNode" /></form>'));
+    });
+
+    it('normalizes uppercase HTML attributes in xhtml mode', () => {
+      const html = HtmlSerializer().serialize(DomParser().parse('<p ID="createElement">x</p>', { format: 'xhtml' }));
+      assert.equal(html, '<p>x</p>');
+      const formHtml = HtmlSerializer().serialize(DomParser().parse('<form><input NAME="removeChild" /></form>', { format: 'xhtml' }));
+      assert.notInclude(formHtml, 'NAME=');
+      assert.notInclude(formHtml, 'name=');
+    });
+
+    it('clears breakout siblings when a special context root is removed', () => {
+      const parser = DomParser();
+      const html = HtmlSerializer().serialize(parser.parse('<b>x</b>--></iframe>text', { context: 'iframe' }));
+      assert.equal(html, '');
+    });
+
+    it('does not skip XHTML normalization when a form nodeType is shadowed', () => {
+      const html = parseXhtml('<input form="f" name="nodeType" data-mce-bogus="1" /><form id="f"><IFRAME><span></span>&lt;/iframe&gt;&lt;b&gt;x&lt;/b&gt;</IFRAME></form>');
+      assert.notInclude(html.toLowerCase(), '<iframe');
+    });
+
+    it('handles uppercase special context names', () => {
+      const parser = DomParser();
+      assert.doesNotThrow(() => parser.parse('<b>x</b>', { context: 'IFRAME', format: 'xhtml' }));
+      assert.doesNotThrow(() => parser.parse('<b>x</b>', { context: 'IFRAME' }));
+    });
+
+    it('does not throw on form clobbering with sanitize: false', () => {
+      const parser = DomParser({ sanitize: false });
+      for (const name of [ 'nodeName', 'nodeType', 'childNodes', 'attributes', 'hasAttribute', 'getAttribute' ]) {
+        assert.doesNotThrow(() => {
+          const html = HtmlSerializer().serialize(parser.parse(`<form><input name="${name}" /></form>`));
+          assert.include(html, name);
+        }, name);
+      }
+    });
+
+    it('removes uppercase malformed raw-text elements in xhtml', () => {
+      assert.equal(parseXhtml(
+        '<IFRAME><span></span>&lt;/iframe&gt;&lt;img src="x" onerror="alert(1)"&gt;</IFRAME>'
+      ), '');
+    });
+
+    it('strips uppercase clobbering attributes on SVG in xhtml', () => {
+      const html = parseXhtml('<svg xmlns="http://www.w3.org/2000/svg" ID="createElement"><rect ID="createElement"></rect></svg>');
+      assert.notInclude(html.toLowerCase(), 'createelement');
     });
   });
 

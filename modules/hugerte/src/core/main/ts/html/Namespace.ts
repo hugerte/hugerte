@@ -1,3 +1,19 @@
+import { Type } from '@ephox/katamari';
+
+const nodeNameGetter = Object.getOwnPropertyDescriptor(window.Node.prototype, 'nodeName')?.get;
+const nodeContains = window.Node.prototype.contains;
+
+const getNodeName = (node: Node): string => {
+  if (nodeNameGetter) {
+    try {
+      return nodeNameGetter.call(node) as string;
+    } catch {
+      return node.nodeName;
+    }
+  }
+  return node.nodeName;
+};
+
 export type NamespaceType = 'html' | 'svg';
 
 export interface NamespaceTracker {
@@ -6,11 +22,13 @@ export interface NamespaceTracker {
   readonly reset: () => void;
 }
 
-export const isNonHtmlElementRootName = (name: string): boolean => name.toLowerCase() === 'svg';
+export const isNonHtmlElementRootName = (name: string): boolean => Type.isString(name) && name.toLowerCase() === 'svg';
 
-export const isNonHtmlElementRoot = (node: Node): boolean => isNonHtmlElementRootName(node.nodeName);
+export const isNonHtmlElementRoot = (node: Node): boolean => isNonHtmlElementRootName(getNodeName(node));
 
-export const toScopeType = (node: Node | undefined): NamespaceType => node?.nodeName === 'svg' ? 'svg' : 'html';
+export const toScopeType = (node: Node | undefined): NamespaceType => node && getNodeName(node).toLowerCase() === 'svg' ? 'svg' : 'html';
+
+const containsNode = (root: Node, node: Node): boolean => nodeContains.call(root, node);
 
 export const namespaceElements = [ 'svg' ];
 
@@ -32,7 +50,7 @@ export const createNamespaceTracker = (): NamespaceTracker => {
     // would let the sanitizer accept non-event-handler attributes that the
     // HTML scope would otherwise reject (notably iframe[srcdoc]).
     let currentScope: Node | undefined = peek();
-    while (currentScope && !currentScope.contains(node)) {
+    while (currentScope && !containsNode(currentScope, node)) {
       scopes.pop();
       currentScope = peek();
     }
