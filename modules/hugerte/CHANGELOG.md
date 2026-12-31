@@ -7,16 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Changed
-- With `sanitize: true` and `format: 'xhtml'`, CDATA sections containing `<` or `>` and comments inside raw-text/RCDATA elements are dropped to keep HTML re-parse output safe.
+- When parsing XHTML (`format: 'xhtml'`) with `sanitize: true`, CDATA sections (with `<`, `>`, or re-parse-sensitive characters, or inside raw-text/RCDATA elements) and comments inside raw-text/RCDATA elements are now dropped so serialized HTML cannot break out on re-parse.
 
 ### Fixed
-- **Security**: Upgraded DOMPurify from 3.4.17 to 3.5.2. This fixes CVE-2026-140391 (fixed in 3.4.18) and CVE-2026-144292 (fixed in 3.5.0), and brings in the 3.5.x `IN_PLACE` fail-closed and clobbering hardening. HugeRTE does not enable `SAFE_FOR_TEMPLATES`; the CVEs affect that option.
-- **Security**: Reworked the sanitizer's mXSS tripwire compensation for DOMPurify 3.5.2, including comment/CDATA pre-walk handling, `preserve_cdata` breakout protection, and XHTML raw-text handling.
+- **Security**: Upgraded DOMPurify from 3.4.17 to 3.5.3, addressing CVE-2026-140391 and CVE-2026-144292 (both require `SAFE_FOR_TEMPLATES`, which HugeRTE does not enable), GHSA-jjh2-wf8h-9r64, GHSA-hj5m-49xm-fr7v and GHSA-rx95-p69q-c54q, and including 3.5.x `IN_PLACE` fail-closed and clobbering hardening. #GH-360
+- **Security**: Updated the sanitizer for DOMPurify 3.5.3, including comment/CDATA pre-walk handling, `preserve_cdata` breakout checks, and lowercasing HTML tags/attributes (plus `id`, `name`, `for`, and `patchsrc` on SVG/MathML).
+- Elements with escaped markup-like text and a comment are no longer emptied by sanitization, and markup comments with emoji are no longer stripped.
 - Text inside disallowed table elements such as `<thead>` is no longer dropped when tables are not allowed by `valid_elements`. #GH-367
 - Sanitization and parsing no longer throw when form controls shadow common DOM properties such as `tagName`, `parentElement`, `replaceChildren`, `contains`, `hasAttribute`, `getAttribute`, `nodeName`, `nodeType`, `childNodes`, or `attributes`.
 - Sanitization no longer throws `Illegal invocation` on non-HTML `<template>` elements.
-- HTML-namespace tag and attribute names are normalized before sanitization (case-insensitively in both HTML and XHTML modes), and security-sensitive attributes (`id`, `name`, `for`, `patchsrc`) are normalized on SVG/MathML too.
-- Resizing objects via the top/left resize handles no longer sets `NaN` styles when shrinking.
+- Dragging top or left resize handles now repositions the resize ghost preview instead of computing `NaN` offsets.
+- Removing an editor with unsaved changes and a floating or sliding toolbar after detaching its iframe no longer throws on Firefox.
+- Pressing Backspace or Delete at a nested list boundary no longer throws `HierarchyRequestError` or scrambles the list. #GH-368
+- Bundled skins no longer leave a `<style>` element behind for every editor removed while another editor is open. #GH-317
 
 ## 1.0.15 - 2026-10-24
 
