@@ -1,6 +1,7 @@
 import { Arr, Cell, Optional } from '@ephox/katamari';
 import { Compare, SugarElement, SugarNode, Traverse } from '@ephox/sugar';
 
+import { normalizeListText } from '../core/NormalizeLists';
 import { createEntry, Entry, EntryFragment } from './Entry';
 import { isList, isListItem, ListType } from './Util';
 
@@ -78,7 +79,7 @@ const parseItem: Parser = (depth: number, itemSelection: Optional<ItemSelection>
     });
 
 const parseList: Parser = (depth: number, itemSelection: Optional<ItemSelection>, selectionState: Cell<boolean>, list: SugarElement<HTMLElement>): Entry[] =>
-  Arr.bind(Traverse.children(list), (element) => {
+  Arr.bind(normalizeListText(list), (element) => {
     const parser = isList(element) ? parseList : parseItem;
     const newDepth = depth + 1;
     return parser(newDepth, itemSelection, selectionState, element);

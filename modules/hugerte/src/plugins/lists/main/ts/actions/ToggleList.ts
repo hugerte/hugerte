@@ -11,6 +11,7 @@ import { fireListEvent } from '../api/Events';
 import * as Bookmark from '../core/Bookmark';
 import { listToggleActionFromListName } from '../core/ListAction';
 import * as NodeType from '../core/NodeType';
+import { normalizeListText } from '../core/NormalizeLists';
 import * as Selection from '../core/Selection';
 import { isCustomList, isWithinNonEditableList } from '../core/Util';
 import { flattenListSelection } from './Indendation';
@@ -40,6 +41,9 @@ const updateListAttrs = (dom: DOMUtils, el: Element, detail: ListDetail): void =
 };
 
 const updateListWithDetails = (dom: DOMUtils, el: Element, detail: ListDetail): void => {
+  if (NodeType.isOlUlNode(el)) {
+    normalizeListText(SugarElement.fromDom(el));
+  }
   updateListStyle(dom, el, detail);
   updateListAttrs(dom, el, detail);
 };
